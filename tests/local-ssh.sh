@@ -8,12 +8,13 @@ if [ "${1:-}" != --isolated ]; then
   exec unshare --mount --propagation private bash "$0" --isolated
 fi
 repo="$(cd "$(dirname "$0")/.." && pwd)"
-source <(sed '/^main "\$@"$/d' "$repo/lib/setup.sh")
-source "$repo/lib/setup/ssh.sh"
-source "$repo/lib/setup/hardening.sh"
-exec 3>&1 4>/dev/null
+source <(sed '/^main "\$@"$/d' "$repo/lib/ubuntu-setup.sh")
+exec 3>&1 4>/dev/null 5>&2
+FDS_READY=1
 trap - ERR
 test_dir="$(mktemp -d)"
+export SETUP_LOG_DIR="$test_dir/logs"
+LOG_DIR="$SETUP_LOG_DIR"
 trap 'rm -rf -- "$test_dir"' EXIT
 mkdir -p "$test_dir/ssh/sshd_config.d" "$test_dir/units" "$test_dir/run"
 mount --bind "$test_dir/ssh" /etc/ssh
@@ -23,7 +24,7 @@ mkdir -p /run/sshd
 (
   exec 8>/run/server-init.lock
   flock -n 8
-  if output="$(bash "$repo/lib/setup.sh" --only=verify 2>&1)"; then
+  if output="$(bash "$repo/lib/ubuntu-setup.sh" --only=verify 2>&1)"; then
     echo 'Concurrent setup unexpectedly succeeded' >&2
     exit 1
   fi
@@ -41,6 +42,7 @@ assert() { "$@" || { printf 'Assertion failed: %s\n' "$*" >&2; exit 1; }; }
 probe_virt=none probe_rc=1 probe_chassis=9 probe_hostname=laptop
 systemd-detect-virt() { printf '%s\n' "$probe_virt"; return "$probe_rc"; }
 hostnamectl() { printf '%s\n' "$probe_hostname"; }
+# shellcheck disable=SC2120
 cat() {
   if [ "${1:-}" = /sys/class/dmi/id/chassis_type ]; then printf '%s\n' "$probe_chassis";
   else command cat "$@"; fi
@@ -70,20 +72,17 @@ have() { command -v "$1" >/dev/null 2>&1; }
 touch /run/.containerenv
 assert test "$(is_local_computer && echo yes || echo no)" = no
 rm /run/.containerenv
-OPT_UI_LOCAL=0
+OPT_LOCAL=0
 resolve_local_access
 assert test "$LOCAL_ACCESS_ENABLED" = 0
-OPT_UI_LOCAL=1
+OPT_LOCAL=1
 resolve_local_access
 assert test "$LOCAL_ACCESS_ENABLED" = 1
-OPT_UI_ALLOW=100.64.0.0/10
-assert test "$(ui_allow_list)" = "100.64.0.0/10,$UI_LOCAL_CIDRS"
 probe_virt=kvm probe_rc=0
 resolve_local_access
 assert test "$LOCAL_ACCESS_ENABLED" = 0
-assert test "$(ui_allow_list)" = 100.64.0.0/10
 unset -f cat hostnamectl systemd-detect-virt
-printf 'PASS: hardware gate and UI scope\n'
+printf 'PASS: hardware gate and local access scope\n'
 
 systemctl() {
   printf '%s\n' "$*" >>"$test_dir/systemctl.log"
@@ -227,8 +226,8 @@ lock_root_password
 unset -f passwd
 printf 'PASS: dry-run and password preservation\n'
 
-# Explicit key-only mode must reject passwords but retain Dokploy's root key
-# access, persist on default reruns, and roll back on conflicting policy.
+# Explicit key-only mode must reject passwords, retain root key access,
+# persist on default reruns, and roll back on conflicting policy.
 reset_config
 LOCAL_ACCESS_ENABLED=0 OPT_SSH_KEY_ONLY=1 OPT_USERNAME=nobody OPT_DRY_RUN=0
 sed -i '/^PasswordAuthentication /d; /^PubkeyAuthentication /d; /^PermitRootLogin /d; /^AuthenticationMethods /d' /etc/ssh/sshd_config
@@ -250,10 +249,7 @@ if (ssh_configure); then die 'Conflicting key-only policy was accepted'; fi
 assert cmp /etc/ssh/sshd_config "$test_dir/key-only-before"
 assert test ! -e /etc/ssh/sshd_config.d/00-server-init-auth.conf
 OPT_SSH_KEY_ONLY=0
-printf 'PASS: key-only policy retains Dokploy root key access, persistence and rollback\n'
+printf 'PASS: key-only policy retains root key access, persistence and rollback\n'
 
-for f in "$repo/lib/setup.sh" "$repo"/lib/setup/*.sh; do bash -n "$f"; done
-for f in "$repo"/lib/setup/*.sh; do verify_module "$(basename "$f" .sh)" "$f"; done
-sed 's/# setup-api: 6/# setup-api: 5/' "$repo/lib/setup/ssh.sh" >"$test_dir/stale.sh"
-if (verify_module ssh "$test_dir/stale.sh"); then die 'Stale module API was accepted'; fi
-printf 'PASS: Bash syntax and module API compatibility\n'
+bash -n "$repo/lib/ubuntu-setup.sh"
+printf 'PASS: Bash syntax validated\n'

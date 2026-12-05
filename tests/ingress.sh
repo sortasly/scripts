@@ -9,10 +9,12 @@ if [ "${1:-}" != --isolated ]; then
 fi
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 # shellcheck disable=SC1090
-source <(sed '/^main "\$@"$/d' "$repo/lib/setup.sh")
-source "$repo/lib/setup/firewall.sh"
-exec 3>&1 4>/dev/null
+source <(sed '/^main "\$@"$/d' "$repo/lib/ubuntu-setup.sh")
+exec 3>&1 4>/dev/null 5>&2
+FDS_READY=1
 test_dir="$(mktemp -d)"
+export SETUP_LOG_DIR="$test_dir/logs"
+LOG_DIR="$SETUP_LOG_DIR"
 declare -a children=()
 pid=''
 trap 'for pid in "${children[@]}"; do kill "$pid" 2>/dev/null || true; done; wait || true; rm -rf -- "$test_dir"' EXIT

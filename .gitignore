@@ -4,6 +4,5 @@
 !Dockerfile
 !*.md
 !lib
-!lib/setup
 !tests
 !*.sh

@@ -1,15 +1,16 @@
 # =============================================================================
-#  Test harness for setup.sh
+#  Test harness for ubuntu-setup.sh
 #
-#  A full Ubuntu 24.04 image running systemd as PID 1, so the parts of setup.sh
-#  that need a real init system can be exercised. This is not a VM: Dokploy's
-#  installer rejects Docker containers, and host-owned settings are skipped.
+#  A full Ubuntu 24.04 image running systemd as PID 1, so the parts of
+#  ubuntu-setup.sh that need a real init system can be exercised. This is not a
+#  VM: host-owned settings (swap, clock, CPU governor, power management) are
+#  skipped.
 #
 #  Build:
 #    docker build -t init-scripts-test .
 #
-#  Run (systemd needs these flags; --privileged is required for iptables,
-#  dockerd and swapon):
+#  Run (systemd needs these flags; --privileged is required for iptables
+#  and swapon):
 #    docker run -d --name init-test --privileged --cgroupns=host \
 #      --tmpfs /run --tmpfs /run/lock \
 #      -v /sys/fs/cgroup:/sys/fs/cgroup:rw \
@@ -18,8 +19,8 @@
 #
 #  Exec in and run the script by hand:
 #    docker exec -it init-test bash
-#    cd /opt/init-scripts && lib/setup.sh --dry-run
-#    lib/setup.sh --skip=dokploy
+#    cd /opt/init-scripts && lib/ubuntu-setup.sh --dry-run
+#    lib/ubuntu-setup.sh
 #
 #  Reset to a clean machine between attempts:
 #    docker rm -f init-test && docker run -d ... (as above)
@@ -57,7 +58,7 @@ RUN systemctl mask \
         getty.target \
         console-getty.service
 
-# setup.sh logs to the journal and expects a writable /run.
+# ubuntu-setup.sh writes run logs to /var/log/server-init and expects a writable /run.
 VOLUME [ "/sys/fs/cgroup" ]
 
 WORKDIR /opt/init-scripts

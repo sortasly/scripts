@@ -6,10 +6,12 @@ repo="$(cd "$(dirname "$0")/.." && pwd)"
 for tool in sshd ssh ssh-keygen openssl unshare mount ip ss; do
   command -v "$tool" >/dev/null || { printf "Missing test dependency: %s\n" "$tool" >&2; exit 1; }
 done
-source <(sed '/^main "\$@"$/d' "$repo/lib/setup.sh")
-source "$repo/lib/setup/ssh.sh"
-exec 3>&1 4>/dev/null
+source <(sed '/^main "\$@"$/d' "$repo/lib/ubuntu-setup.sh")
+exec 3>&1 4>/dev/null 5>&2
+FDS_READY=1
 scratch=$(mktemp -d /var/tmp/ssh-login-audit.XXXXXX)
+export SETUP_LOG_DIR="$scratch/logs"
+LOG_DIR="$SETUP_LOG_DIR"
 daemon=''
 trap 'if [ -n "$daemon" ]; then kill "$daemon" 2>/dev/null || true; wait "$daemon" 2>/dev/null || true; fi; rm -rf -- "$scratch"' EXIT
 mkdir "$scratch/config" "$scratch/home"
@@ -54,4 +56,4 @@ result=$(ssh "${opts[@]}" -i "$scratch/client" root@127.0.0.1 'id -u')
 if ssh "${opts[@]}" -o PubkeyAuthentication=no -o PreferredAuthentications=password root@127.0.0.1 true 2>/dev/null; then
   echo 'Password-only SSH unexpectedly accepted' >&2; exit 1
 fi
-printf 'PASS: actual root SSH command with Dokploy-style RSA-4096 key; password-only client rejected (isolated fixture, PAM disabled)\n'
+printf 'PASS: actual root SSH command with RSA-4096 key; password-only client rejected (isolated fixture, PAM disabled)\n'

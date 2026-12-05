@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# Deterministic console fixtures. No provisioning or host configuration changes.
+# Deterministic console and file-logging fixtures. No host configuration changes.
 set -Eeuo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 # shellcheck disable=SC1090
-source <(sed '/^main "\$@"$/d' "$repo/lib/setup.sh")
-exec 3>&1 4>/dev/null
+source <(sed '/^main "\$@"$/d' "$repo/lib/ubuntu-setup.sh")
+exec 3>&1 4>/dev/null 5>&2
+FDS_READY=1
 trap - ERR
 test_dir="$(mktemp -d)"
 trap 'rm -rf -- "$test_dir"' EXIT
+LOG_DIR="$test_dir/logs"
 assert() { "$@" || { printf 'Assertion failed: %s\n' "$*" >&2; exit 1; }; }
 probe=lxc probe_rc=0
 systemd-detect-virt() {
@@ -38,38 +40,47 @@ for probe in lxc docker kvm wsl none unknown; do
 done
 echo 'PASS: CT, VM, container, WSL, bare-metal and unknown classification'
 
-hostname() { echo ct-gateway-with-a-deliberately-long-hostname-for-narrow-consoles; }
+hostname() { echo ct-gateway-01; }
 uname() { echo 6.8.12-4-pve; }
 OS_PRETTY='Debian GNU/Linux 12 (bookworm)' ARCH=amd64
-TO_RUN=(base swap verify) SKIPPED=(docker ssh fail2ban)
+TO_RUN=(base swap verify) SKIPPED=(ssh fail2ban)
 STEP_TOTAL=3 OPT_DRY_RUN=1 TTY=0 OPT_VERBOSE=0
 probe=lxc probe_rc=0
-for width in 32 48 80 96; do
-  TERM_COLS="$width" STEP_INDEX=0 STEP_TITLE='' WARNINGS=() AUTO_SKIPPED=() STEP_TIMES=()
-  exec 3>"$test_dir/$width.txt"
-  banner
-  section COMPONENTS
-  step 'Base packages'
-  detail 'INTERNAL DETAIL MUST STAY IN JOURNAL'
-  ok 'UNPROVEN INSTALL SUCCESS MUST STAY IN JOURNAL'
-  step Swap
-  step_skip 'Container: swap is managed by the host'
-  step Verify
-  warn 'Check provider firewall access before disconnecting.'
-  step_finish
-  summary
-  exec 3>&1
-  while IFS= read -r line; do
-    assert test "${#line}" -le "$width"
-  done <"$test_dir/$width.txt"
-  if grep -qE 'INTERNAL DETAIL|UNPROVEN INSTALL|\x1b' "$test_dir/$width.txt"; then exit 1; fi
-  assert test "$(grep -c 'disconnecting' "$test_dir/$width.txt")" = 1
-  assert grep -q SKIP "$test_dir/$width.txt"
-  assert grep -q PLAN "$test_dir/$width.txt"
-  assert grep -q NOTE "$test_dir/$width.txt"
-  assert grep -q 'Debian GNU/Linux' "$test_dir/$width.txt"
-done
-echo 'PASS: 32/48/80/96-column layouts, wrapped identifiers, preview labels and single warning summary'
+
+open_log
+assert test -n "$LOG_FILE"
+assert test "${LOG_FILE#/}" != "$LOG_FILE"
+assert test -f "$LOG_FILE"
+
+STEP_INDEX=0 STEP_TITLE='' WARNINGS=() AUTO_SKIPPED=()
+STEP_DONE_COUNT=0 STEP_SKIP_COUNT=0 STEP_NOTE_COUNT=0
+exec 3>"$test_dir/out.txt"
+banner
+ui ""
+ui "Steps"
+step 'Base packages'
+detail 'INTERNAL DETAIL MUST STAY IN LOG FILE'
+ok 'UNPROVEN INSTALL SUCCESS MUST STAY IN LOG FILE'
+step Swap
+step_skip 'Container: swap is managed by the host'
+step Verify
+warn 'Check provider firewall access before disconnecting.'
+step_finish
+summary
+exec 3>&1
+
+# Non-TTY output stays clean ASCII with no ANSI escapes and no leaked details.
+if grep -qE 'INTERNAL DETAIL|UNPROVEN INSTALL|\x1b|╭|╰|─' "$test_dir/out.txt"; then exit 1; fi
+assert test "$(grep -c 'disconnecting' "$test_dir/out.txt")" = 1
+assert grep -q 'SKIP' "$test_dir/out.txt"
+assert grep -q 'PLAN' "$test_dir/out.txt"
+assert grep -q 'NOTE' "$test_dir/out.txt"
+assert grep -q 'Debian GNU/Linux' "$test_dir/out.txt"
+assert grep -qF "$LOG_FILE" "$test_dir/out.txt"
+# Detailed lines must be recorded in the log file.
+assert grep -q 'INTERNAL DETAIL MUST STAY IN LOG FILE' "$LOG_FILE"
+assert grep -q 'UNPROVEN INSTALL SUCCESS MUST STAY IN LOG FILE' "$LOG_FILE"
+echo 'PASS: clean ASCII console output, preview labels, single warning summary and file logging'
 
 # Transaction warnings must still be visible when emitted by a subshell.
 exec 3>"$test_dir/subshell.txt"
@@ -77,3 +88,16 @@ exec 3>"$test_dir/subshell.txt"
 exec 3>&1
 assert grep -q 'Rollback information survives' "$test_dir/subshell.txt"
 echo 'PASS: subshell recovery messages remain visible'
+
+# Fatal error must write to the log file and report its full absolute path on stderr.
+if (
+  exec 5>"$test_dir/err.txt"
+  die 'Simulated catastrophic failure' 42
+) >"$test_dir/err-out.txt" 2>&1; then
+  echo 'die unexpectedly exited 0' >&2
+  exit 1
+fi
+assert grep -q 'Simulated catastrophic failure' "$test_dir/err.txt"
+assert grep -qF "$LOG_FILE" "$test_dir/err.txt"
+assert grep -q 'FATAL:.*Simulated catastrophic failure' "$LOG_FILE"
+echo 'PASS: fatal errors record to log file and show full absolute path'
