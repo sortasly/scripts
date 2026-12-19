@@ -41,8 +41,10 @@ git diff --check
   file output and full path reporting, atomic/failed writes, symlinks, firewall
   preservation, rescue passwords, unified power configuration, Bash syntax, and
   truncated-download safety.
-- `ui.sh`: instance classification, plain ASCII console layout, preview labels,
-  warning summaries, subshell recovery messages, and fatal error file logging.
+- `ui.sh`: instance classification, plain ASCII non-TTY output, interactive
+  UTF-8 TTY box geometry and responsive wrapping, locale/`NO_COLOR` gating,
+  verbose nesting, live spinner exit/cursor handling, warning summaries,
+  subshell recovery messages, and fatal error file logging.
 - `local-ssh.sh`: real OpenSSH policy checks in a mount namespace; hardware
   gating, LAN scope, key appends, retained ports/socket addresses, reruns,
   dry-run, and rollback. Requires root, OpenSSH, and mount namespaces.

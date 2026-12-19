@@ -15,9 +15,13 @@ fallback when `/var/log/server-init` is not writable). Up to 20 recent logs are
 retained automatically. On any error, the script prints the last 20 log lines
 and the full path to the log file on standard error.
 
-Console output is plain ASCII with one status line per step (`DONE`, `PLAN`,
-`SKIP`, `NOTE`, `FAIL`), a compact header, grouped warnings, and a final
-summary. Pass `--verbose` to print per-step detail lines on the console as well.
+Interactive UTF-8 terminals display a framed overview header, adaptive colors
+(honouring `NO_COLOR` and `--no-color`), aligned per-step outcomes (`DONE`,
+`PLAN`, `SKIP`, `NOTE`, `FAIL`) with timings, live non-wrapping spinners during
+long operations, wrapped grouped warnings, and a final summary. Non-TTY streams
+and non-UTF-8 locales automatically fall back to clean plain ASCII with no ANSI
+escapes. Pass `--verbose` to print nested per-step detail lines on the console
+as well.
 
 List everything you can skip:
 

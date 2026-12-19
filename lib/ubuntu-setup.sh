@@ -117,6 +117,11 @@ LAST_FAILED_CMD=""
 STEP_INDEX=0
 STEP_TOTAL=0
 TTY=0
+USE_UNICODE=0
+TERM_COLS=80
+LABEL_W=10
+CURSOR_HIDDEN=0
+SPIN_CHILD_PID=""
 START_TIME=$SECONDS
 RAW_ARGS=""
 
@@ -155,11 +160,16 @@ INSTANCE_TYPE="Unknown"
 INSTANCE_PLATFORM="Unknown"
 
 # -----------------------------------------------------------------------------
-# File descriptors and minimal ANSI styling.
+# File descriptors, terminal geometry, and adaptive ANSI styling.
 #
 # fd 3: normal console output (stdout)
 # fd 4: log file (opened by open_log)
 # fd 5: error output (stderr)
+#
+# Interactive UTF-8 TTYs get a framed dashboard, adaptive colors (24-bit ->
+# 256-color -> 16-color), aligned status badges, and a live non-wrapping
+# spinner. Non-TTY streams (pipes, CI, redirected logs) and non-UTF-8 locales
+# stay clean plain ASCII with zero ANSI escapes (when non-TTY or NO_COLOR).
 # -----------------------------------------------------------------------------
 FDS_READY=0
 init_fds() {
@@ -169,30 +179,132 @@ init_fds() {
 }
 
 NC='' BOLD='' DIM=''
-C_OK='' C_WARN='' C_ERR='' C_INFO='' C_MUTED=''
+C_TITLE='' C_ACCENT='' C_OK='' C_WARN='' C_ERR='' C_INFO='' C_MUTED='' C_RULE=''
+C_BADGE_OK='' C_BADGE_INFO='' C_BADGE_WARN='' C_BADGE_ERR=''
+
+color_depth() {
+  case "${TERM:-}" in
+    dumb) printf '0'; return 0 ;;
+  esac
+  case "${COLORTERM:-}" in
+    truecolor|24bit) printf '3'; return 0 ;;
+  esac
+  local n=""
+  if command -v tput >/dev/null 2>&1; then
+    n="$(tput colors 2>/dev/null || true)"
+  fi
+  [[ "$n" =~ ^[0-9]+$ ]] || n=8
+  if [ "$n" -ge 256 ]; then
+    printf '2'
+  elif [ "$n" -ge 8 ]; then
+    printf '1'
+  else
+    printf '0'
+  fi
+}
+
+supports_unicode() {
+  [ "$TTY" -eq 1 ] || return 1
+  case "${TERM:-}" in ''|dumb) return 1 ;; esac
+  local loc="${LC_ALL:-${LC_CTYPE:-${LANG:-}}}"
+  if [ -z "$loc" ] && command -v locale >/dev/null 2>&1; then
+    loc="$(locale charmap 2>/dev/null || true)"
+  fi
+  case "$loc" in
+    *[Uu][Tt][Ff]-8*|*[Uu][Tt][Ff]8*) return 0 ;;
+  esac
+  return 1
+}
+
+detect_width() {
+  local cols=""
+  if [ "$TTY" -eq 1 ]; then
+    if command -v tput >/dev/null 2>&1; then
+      cols="$(tput cols 2>/dev/null || true)"
+    fi
+    if ! [[ "$cols" =~ ^[0-9]+$ ]]; then
+      cols="$(stty size </dev/tty 2>/dev/null | awk '{print $2}' || true)"
+    fi
+  fi
+  [[ "$cols" =~ ^[0-9]+$ ]] || cols="${COLUMNS:-80}"
+  [[ "$cols" =~ ^[0-9]+$ ]] || cols=80
+  [ "$cols" -ge 40 ] || cols=40
+  [ "$cols" -le 96 ] || cols=96
+  TERM_COLS="$cols"
+}
 
 setup_colors() {
   TTY=0
+  USE_UNICODE=0
   NC='' BOLD='' DIM=''
-  C_OK='' C_WARN='' C_ERR='' C_INFO='' C_MUTED=''
+  C_TITLE='' C_ACCENT='' C_OK='' C_WARN='' C_ERR='' C_INFO='' C_MUTED='' C_RULE=''
+  C_BADGE_OK='' C_BADGE_INFO='' C_BADGE_WARN='' C_BADGE_ERR=''
+
   [ -t 1 ] && TTY=1
+  detect_width
+  if supports_unicode; then
+    USE_UNICODE=1
+  fi
   if [ "${NO_COLOR+x}" = x ] || [ "$OPT_NO_COLOR" -eq 1 ] || [ "$TTY" -eq 0 ]; then
     return 0
   fi
+
+  local depth
+  depth="$(color_depth)"
+  [ "$depth" = "0" ] && return 0
+
   NC=$'\033[0m'
   BOLD=$'\033[1m'
   DIM=$'\033[2m'
-  C_OK=$'\033[32m'
-  C_WARN=$'\033[33m'
-  C_ERR=$'\033[31m'
-  C_INFO=$'\033[36m'
-  C_MUTED=$'\033[2m'
+  C_TITLE="$BOLD"
+
+  case "$depth" in
+    3)
+      C_ACCENT=$'\033[38;2;6;182;212m'
+      C_INFO=$'\033[38;2;14;165;233m'
+      C_OK=$'\033[38;2;34;197;94m'
+      C_WARN=$'\033[38;2;245;158;11m'
+      C_ERR=$'\033[38;2;239;68;68m'
+      C_MUTED=$'\033[38;2;120;134;154m'
+      C_RULE=$'\033[38;2;100;116;139m'
+      C_BADGE_OK=$'\033[48;2;22;163;74;38;2;255;255;255;1m'
+      C_BADGE_INFO=$'\033[48;2;2;132;199;38;2;255;255;255;1m'
+      C_BADGE_WARN=$'\033[48;2;217;119;6;38;2;255;255;255;1m'
+      C_BADGE_ERR=$'\033[48;2;220;38;38;38;2;255;255;255;1m'
+      ;;
+    2)
+      C_ACCENT=$'\033[38;5;38m'
+      C_INFO=$'\033[38;5;39m'
+      C_OK=$'\033[38;5;41m'
+      C_WARN=$'\033[38;5;214m'
+      C_ERR=$'\033[38;5;203m'
+      C_MUTED=$'\033[38;5;245m'
+      C_RULE=$'\033[38;5;240m'
+      C_BADGE_OK=$'\033[48;5;35;38;5;231;1m'
+      C_BADGE_INFO=$'\033[48;5;32;38;5;231;1m'
+      C_BADGE_WARN=$'\033[48;5;172;38;5;231;1m'
+      C_BADGE_ERR=$'\033[48;5;160;38;5;231;1m'
+      ;;
+    *)
+      C_ACCENT=$'\033[36m'
+      C_INFO=$'\033[36m'
+      C_OK=$'\033[32m'
+      C_WARN=$'\033[33m'
+      C_ERR=$'\033[31m'
+      C_MUTED=$'\033[2m'
+      C_RULE=$'\033[2m'
+      C_BADGE_OK=$'\033[42;30;1m'
+      C_BADGE_INFO=$'\033[46;30;1m'
+      C_BADGE_WARN=$'\033[43;30;1m'
+      C_BADGE_ERR=$'\033[41;37;1m'
+      ;;
+  esac
 }
 
 # -----------------------------------------------------------------------------
 # File logging
 # -----------------------------------------------------------------------------
-strip_ansi() { printf '%s' "$1" | sed -e 's/\x1b\[[0-9;]*m//g'; }
+strip_ansi() { printf '%s' "$1" | sed -e $'s/\033\\[[0-9;]*[A-Za-z]//g'; }
 
 abs_file_path() {
   local p="$1" dir base
@@ -274,7 +386,7 @@ log() {
 }
 
 # -----------------------------------------------------------------------------
-# Console output helpers
+# Console output helpers, layout geometry, and live progress
 # -----------------------------------------------------------------------------
 ui() { printf '%s\n' "$*" >&3; }
 
@@ -286,32 +398,262 @@ err_ui() {
   fi
 }
 
+# Count visible screen columns for plain text (no ANSI escapes). Works under
+# both C and UTF-8 locales by folding multi-byte UI glyphs to single bytes.
+dwidth() {
+  local s="$1"
+  s="${s//·/.}"
+  s="${s//—/-}"
+  s="${s//–/-}"
+  s="${s//…/.}"
+  s="${s//✔/+}"
+  s="${s//✖/x}"
+  s="${s//○/o}"
+  s="${s//▸/>}"
+  s="${s//─/-}"
+  s="${s//━/=}"
+  s="${s//│/|}"
+  s="${s//╭/+}"
+  s="${s//╮/+}"
+  s="${s//╰/+}"
+  s="${s//╯/+}"
+  printf '%s' "${#s}"
+}
+
+repeat_str() {
+  local ch="$1" n="$2" i out=""
+  for ((i = 0; i < n; i++)); do
+    out+="$ch"
+  done
+  printf '%s' "$out"
+}
+
+truncate_text() {
+  local text="$1" max="$2" ell="..." ell_w=3
+  if [ "$USE_UNICODE" -eq 1 ]; then
+    ell="…"
+    ell_w=1
+  fi
+  if [ "$(dwidth "$text")" -le "$max" ]; then
+    printf '%s' "$text"
+    return 0
+  fi
+  if [ "$max" -le "$ell_w" ]; then
+    printf '%s' "${text:0:$max}"
+    return 0
+  fi
+  local limit=$((max - ell_w))
+  local out="${text:0:$limit}"
+  while [ "$(dwidth "$out")" -gt "$limit" ] && [ -n "$out" ]; do
+    out="${out%?}"
+  done
+  printf '%s%s' "$out" "$ell"
+}
+
+pluralize() {
+  local n="$1" singular="$2" plural="${3:-${2}s}"
+  if [ "$n" -eq 1 ]; then
+    printf '%s %s' "$n" "$singular"
+  else
+    printf '%s %s' "$n" "$plural"
+  fi
+}
+
+# Greedy word wrap to a column budget (one output line per wrapped line).
+# Always run inside a process substitution so set -f never leaks to the caller.
+wrap_text() {
+  set -f
+  local width="$1"; shift
+  [ "$width" -ge 12 ] || width=12
+  local line="" word
+  # shellcheck disable=SC2048,SC2086
+  for word in $*; do
+    if [ "$(dwidth "$word")" -gt "$width" ]; then
+      [ -z "$line" ] || { printf '%s\n' "$line"; line=""; }
+      while [ "$(dwidth "$word")" -gt "$width" ]; do
+        printf '%s\n' "${word:0:$width}"
+        word="${word:$width}"
+      done
+    fi
+    if [ -z "$line" ]; then
+      line="$word"
+    elif [ $(( $(dwidth "$line") + 1 + $(dwidth "$word") )) -le "$width" ]; then
+      line="$line $word"
+    else
+      printf '%s\n' "$line"
+      line="$word"
+    fi
+  done
+  [ -n "$line" ] && printf '%s\n' "$line"
+  return 0
+}
+
+hide_cursor() {
+  if [ "$TTY" -eq 1 ] && [ "$CURSOR_HIDDEN" -eq 0 ] && [ "$FDS_READY" -eq 1 ]; then
+    printf '\033[?25l' >&3 2>/dev/null || true
+    CURSOR_HIDDEN=1
+  fi
+  return 0
+}
+
+show_cursor() {
+  if [ "$CURSOR_HIDDEN" -eq 1 ]; then
+    if [ "$FDS_READY" -eq 1 ]; then
+      printf '\033[?25h' >&3 2>/dev/null || true
+    else
+      printf '\033[?25h' 2>/dev/null || true
+    fi
+    CURSOR_HIDDEN=0
+  fi
+  return 0
+}
+
 clear_progress() {
   if [ "$STEP_LIVE" -eq 1 ]; then
-    printf '\r\033[2K' >&3
+    if [ "$TTY" -eq 1 ]; then
+      printf '\r\033[2K' >&3
+    fi
     STEP_LIVE=0
   fi
   return 0
 }
 
+ui_section() {
+  local title="$1" col="${2:-$C_ACCENT}"
+  ui ""
+  if [ "$USE_UNICODE" -eq 1 ]; then
+    local title_w used fill
+    title_w="$(dwidth "$title")"
+    used=$(( 2 + title_w + 1 ))
+    fill=$(( TERM_COLS - used ))
+    [ "$fill" -ge 3 ] || fill=3
+    printf '  %b%s%b %b%s%b\n' \
+      "${col}${BOLD}" "$title" "$NC" \
+      "$C_RULE" "$(repeat_str "─" "$fill")" "$NC" >&3
+  else
+    ui "${col}${BOLD}${title}${NC}"
+  fi
+}
+
+err_section() {
+  local title="$1" col="${2:-$C_ERR}"
+  err_ui ""
+  if [ "$USE_UNICODE" -eq 1 ]; then
+    local prefix="✖ ${title}" prefix_w used fill
+    prefix_w="$(dwidth "$prefix")"
+    used=$(( 2 + prefix_w + 1 ))
+    fill=$(( TERM_COLS - used ))
+    [ "$fill" -ge 3 ] || fill=3
+    err_ui "$(printf '  %b%s%b %b%s%b' \
+      "${col}${BOLD}" "$prefix" "$NC" \
+      "$C_RULE" "$(repeat_str "─" "$fill")" "$NC")"
+  else
+    err_ui "${col}${BOLD}${title}${NC}"
+  fi
+}
+
 kv() {
   local label="$1" value="$2" col="${3:-}"
-  printf '  %b%-9s%b %b%s%b\n' "$C_MUTED" "$label" "$NC" "$col" "$value" "$NC" >&3
+  local indent="  "
+  [ "$USE_UNICODE" -eq 1 ] && indent="    "
+  local avail=$(( TERM_COLS - ${#indent} - LABEL_W - 2 ))
+  [ "$avail" -ge 20 ] || avail=20
+  local first=1 out
+  if [ "$TTY" -eq 1 ] && [ "$(dwidth "$value")" -gt "$avail" ]; then
+    while IFS= read -r out; do
+      if [ "$first" -eq 1 ]; then
+        printf '%s%b%-*s%b  %b%s%b\n' "$indent" "$C_MUTED" "$LABEL_W" "$label" "$NC" "$col" "$out" "$NC" >&3
+        first=0
+      else
+        printf '%s%*s  %b%s%b\n' "$indent" "$LABEL_W" "" "$col" "$out" "$NC" >&3
+      fi
+    done < <(wrap_text "$avail" "$value")
+  else
+    printf '%s%b%-*s%b  %b%s%b\n' "$indent" "$C_MUTED" "$LABEL_W" "$label" "$NC" "$col" "$value" "$NC" >&3
+  fi
   log "[info] ${label}: $(strip_ansi "$value")"
+}
+
+# Print a key-value row without wrapping (for file paths and copyable commands).
+kv_raw() {
+  local label="$1" value="$2" col="${3:-}"
+  local indent="  "
+  [ "$USE_UNICODE" -eq 1 ] && indent="    "
+  printf '%s%b%-*s%b  %b%s%b\n' "$indent" "$C_MUTED" "$LABEL_W" "$label" "$NC" "$col" "$value" "$NC" >&3
+  log "[info] ${label}: $(strip_ansi "$value")"
+}
+
+kv_note() {
+  local value="$1" col="${2:-$C_MUTED}"
+  local indent="  "
+  [ "$USE_UNICODE" -eq 1 ] && indent="    "
+  local avail=$(( TERM_COLS - ${#indent} - LABEL_W - 2 ))
+  [ "$avail" -ge 20 ] || avail=20
+  local out
+  if [ "$TTY" -eq 1 ] && [ "$(dwidth "$value")" -gt "$avail" ]; then
+    while IFS= read -r out; do
+      printf '%s%*s  %b%s%b\n' "$indent" "$LABEL_W" "" "$col" "$out" "$NC" >&3
+    done < <(wrap_text "$avail" "$value")
+  else
+    printf '%s%*s  %b%s%b\n' "$indent" "$LABEL_W" "" "$col" "$value" "$NC" >&3
+  fi
+  log "[info]   $(strip_ansi "$value")"
 }
 
 err_kv() {
   local label="$1" value="$2" col="${3:-}"
-  err_ui "$(printf '  %b%-9s%b %b%s%b' "$C_MUTED" "$label" "$NC" "$col" "$value" "$NC")"
+  local indent="  "
+  [ "$USE_UNICODE" -eq 1 ] && indent="    "
+  local avail=$(( TERM_COLS - ${#indent} - LABEL_W - 2 ))
+  [ "$avail" -ge 20 ] || avail=20
+  local first=1 out
+  if [ "$TTY" -eq 1 ] && [ "$(dwidth "$value")" -gt "$avail" ]; then
+    while IFS= read -r out; do
+      if [ "$first" -eq 1 ]; then
+        err_ui "$(printf '%s%b%-*s%b  %b%s%b' "$indent" "$C_MUTED" "$LABEL_W" "$label" "$NC" "$col" "$out" "$NC")"
+        first=0
+      else
+        err_ui "$(printf '%s%*s  %b%s%b' "$indent" "$LABEL_W" "" "$col" "$out" "$NC")"
+      fi
+    done < <(wrap_text "$avail" "$value")
+  else
+    err_ui "$(printf '%s%b%-*s%b  %b%s%b' "$indent" "$C_MUTED" "$LABEL_W" "$label" "$NC" "$col" "$value" "$NC")"
+  fi
+}
+
+err_kv_raw() {
+  local label="$1" value="$2" col="${3:-}"
+  local indent="  "
+  [ "$USE_UNICODE" -eq 1 ] && indent="    "
+  err_ui "$(printf '%s%b%-*s%b  %b%s%b' "$indent" "$C_MUTED" "$LABEL_W" "$label" "$NC" "$col" "$value" "$NC")"
 }
 
 info() { detail "$@"; }
 
+verbose_line() {
+  local tag="$1" glyph="$2" col="$3" msg="$4"
+  clear_progress
+  if [ "$USE_UNICODE" -eq 1 ]; then
+    local avail=$(( TERM_COLS - 18 ))
+    [ "$avail" -ge 20 ] || avail=20
+    local first=1 out
+    while IFS= read -r out; do
+      if [ "$first" -eq 1 ]; then
+        printf '             %b│%b  %b%s%b %s\n' "$C_RULE" "$NC" "$col" "$glyph" "$NC" "$out" >&3
+        first=0
+      else
+        printf '             %b│%b    %s\n' "$C_RULE" "$NC" "$out" >&3
+      fi
+    done < <(wrap_text "$avail" "$msg")
+  else
+    printf '          %b%-4s%b  %s\n' "$col" "$tag" "$NC" "$msg" >&3
+  fi
+}
+
 detail() {
   log "[detail] $*"
   if [ "$OPT_VERBOSE" -eq 1 ]; then
-    clear_progress
-    printf '          %binfo%b  %s\n' "$C_MUTED" "$NC" "$*" >&3
+    verbose_line "info" "·" "$C_MUTED" "$*"
   fi
   return 0
 }
@@ -319,8 +661,7 @@ detail() {
 ok() {
   log "[ok] $*"
   if [ "$OPT_VERBOSE" -eq 1 ]; then
-    clear_progress
-    printf '          %bok%b    %s\n' "$C_OK" "$NC" "$*" >&3
+    verbose_line "ok" "✔" "$C_OK" "$*"
   fi
   return 0
 }
@@ -339,12 +680,31 @@ warn() {
   # so print their warnings immediately.
   if [ "${BASHPID:-$$}" != "$$" ]; then
     clear_progress
-    printf '  %bWARN%b  %s\n' "$C_WARN" "$NC" "$*" >&3
+    if [ "$TTY" -eq 1 ]; then
+      local indent="  " lead="WARN  " lead_w=6
+      if [ "$USE_UNICODE" -eq 1 ]; then
+        indent="    "
+        lead="! WARN  "
+        lead_w=8
+      fi
+      local avail=$(( TERM_COLS - ${#indent} - lead_w ))
+      [ "$avail" -ge 20 ] || avail=20
+      local first=1 out
+      while IFS= read -r out; do
+        if [ "$first" -eq 1 ]; then
+          printf '%s%b%s%b%s\n' "$indent" "${C_WARN}${BOLD}" "$lead" "$NC" "$out" >&3
+          first=0
+        else
+          printf '%s%*s%s\n' "$indent" "$lead_w" "" "$out" >&3
+        fi
+      done < <(wrap_text "$avail" "$*")
+    else
+      printf '  %bWARN%b  %s\n' "$C_WARN" "$NC" "$*" >&3
+    fi
   else
     WARNINGS+=("${STEP_TITLE:-Preflight}: $(strip_ansi "$*")")
     if [ "$OPT_VERBOSE" -eq 1 ]; then
-      clear_progress
-      printf '          %bwarn%b  %s\n' "$C_WARN" "$NC" "$*" >&3
+      verbose_line "warn" "!" "$C_WARN" "$*"
     fi
   fi
   return 0
@@ -368,32 +728,164 @@ flush_deprecation_warnings() {
 
 render_warnings() {
   [ "${#WARNINGS[@]}" -gt 0 ] || return 0
-  ui ""
-  ui "${C_WARN}${BOLD}Warnings (${#WARNINGS[@]})${NC}"
-  local item
+  ui_section "Warnings (${#WARNINGS[@]})" "$C_WARN"
+  local indent="  "
+  [ "$USE_UNICODE" -eq 1 ] && indent="    "
+  local avail=$(( TERM_COLS - ${#indent} - 3 ))
+  [ "$avail" -ge 20 ] || avail=20
+  local item first out src rest
   for item in "${WARNINGS[@]}"; do
-    printf '  %b!%b %s\n' "$C_WARN" "$NC" "$item" >&3
+    if [ "$TTY" -eq 1 ]; then
+      first=1
+      while IFS= read -r out; do
+        if [ "$first" -eq 1 ]; then
+          if [[ "$out" == *": "* ]]; then
+            src="${out%%: *}"
+            rest="${out#*: }"
+            printf '%s%b!%b  %b%s:%b %s\n' \
+              "$indent" "${C_WARN}${BOLD}" "$NC" \
+              "$C_WARN" "$src" "$NC" "$rest" >&3
+          else
+            printf '%s%b!%b  %s\n' "$indent" "${C_WARN}${BOLD}" "$NC" "$out" >&3
+          fi
+          first=0
+        else
+          printf '%s   %s\n' "$indent" "$out" >&3
+        fi
+      done < <(wrap_text "$avail" "$item")
+    else
+      printf '  %b!%b %s\n' "$C_WARN" "$NC" "$item" >&3
+    fi
   done
 }
 
 render_log_tail() {
   [ -n "$LOG_FILE" ] && [ -r "$LOG_FILE" ] && [ -s "$LOG_FILE" ] || return 0
-  local lines
-  lines="$(wc -l <"$LOG_FILE" 2>/dev/null || echo 0)"
-  [ "${lines:-0}" -gt 1 ] || return 0
+  local lines shown line
+  lines="$(wc -l <"$LOG_FILE" 2>/dev/null | tr -d '[:space:]' || echo 0)"
+  [[ "$lines" =~ ^[0-9]+$ ]] || lines=0
+  [ "$lines" -gt 1 ] || return 0
+  shown="$lines"
+  [ "$shown" -le 20 ] || shown=20
   err_ui ""
-  err_ui "${C_MUTED}Last 20 log lines:${NC}"
-  tail -n 20 "$LOG_FILE" 2>/dev/null | sed 's/^/  /' >&5 || true
+  if [ "$USE_UNICODE" -eq 1 ]; then
+    err_ui "    ${C_MUTED}Last $(pluralize "$shown" "log line"):${NC}"
+    while IFS= read -r line || [ -n "$line" ]; do
+      err_ui "    ${C_RULE}│${NC} ${C_MUTED}${line}${NC}"
+    done < <(tail -n "$shown" "$LOG_FILE" 2>/dev/null || true)
+  else
+    err_ui "${C_MUTED}Last $(pluralize "$shown" "log line"):${NC}"
+    tail -n "$shown" "$LOG_FILE" 2>/dev/null | sed 's/^/  /' >&5 || true
+  fi
   err_ui ""
 }
 
+SPIN_FRAMES_UNICODE=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
+SPIN_FRAMES_ASCII=('|' '/' '-' '\')
+
+spin_draw() {
+  local frame="$1" prefix="$2" title="$3" submsg="$4" elapsed="$5"
+  local status_txt="RUN " time_txt=""
+  [ -n "$elapsed" ] && [ "$elapsed" -ge 2 ] && time_txt="$(fmt_secs "$elapsed")"
+
+  local indent="  " glyph_gap="" sep=" - "
+  if [ "$USE_UNICODE" -eq 1 ]; then
+    indent="    "
+    glyph_gap=" "
+    sep=" · "
+  fi
+
+  local msg="$title"
+  if [ -n "$submsg" ]; then
+    if [ -n "$msg" ]; then
+      msg="${msg}${sep}${submsg}"
+    else
+      msg="$submsg"
+    fi
+  fi
+
+  local fixed_w=$(( ${#indent} + ${#prefix} + 2 + 1 + ${#glyph_gap} + 4 + 2 ))
+  local time_w=0
+  [ -n "$time_txt" ] && time_w=$(( ${#time_txt} + 2 ))
+  local budget=$(( TERM_COLS - fixed_w - time_w ))
+  [ "$budget" -ge 12 ] || budget=12
+
+  local shown_msg shown_w pad
+  shown_msg="$(truncate_text "$msg" "$budget")"
+  if [ -n "$time_txt" ]; then
+    shown_w="$(dwidth "$shown_msg")"
+    pad=$(( TERM_COLS - fixed_w - shown_w - ${#time_txt} ))
+    [ "$pad" -ge 2 ] || pad=2
+    printf '\r\033[2K%s%b%s%b  %b%s%s%s%b  %s%*s%b%s%b' \
+      "$indent" "$C_MUTED" "$prefix" "$NC" \
+      "$C_INFO" "$frame" "$glyph_gap" "$status_txt" "$NC" \
+      "$shown_msg" "$pad" "" "$C_MUTED" "$time_txt" "$NC" >&3
+  else
+    printf '\r\033[2K%s%b%s%b  %b%s%s%s%b  %s' \
+      "$indent" "$C_MUTED" "$prefix" "$NC" \
+      "$C_INFO" "$frame" "$glyph_gap" "$status_txt" "$NC" \
+      "$shown_msg" >&3
+  fi
+  STEP_LIVE=1
+}
+
+preflight_status() {
+  [ "$TTY" -eq 1 ] && [ "$OPT_VERBOSE" -eq 0 ] && [ "$OPT_DRY_RUN" -eq 0 ] || return 0
+  local frame="·"
+  [ "$USE_UNICODE" -eq 1 ] || frame="*"
+  spin_draw "$frame" "[pre]  " "Preflight" "$1" ""
+}
+
+render_step_outcome() {
+  local idx="$1" total="$2" status="$3" glyph="$4" col="$5" title="$6" extra_plain="$7" extra_col="$8" timing_str="$9"
+  local prefix
+  prefix="$(printf '[%02d/%02d]' "$idx" "$total")"
+
+  if [ "$USE_UNICODE" -eq 1 ]; then
+    local title_w extra_w left_w timing_w pad
+    title_w="$(dwidth "$title")"
+    extra_w="$(dwidth "$extra_plain")"
+    left_w=$(( 4 + ${#prefix} + 2 + 1 + 1 + 4 + 2 + title_w + extra_w ))
+    if [ -n "$timing_str" ]; then
+      timing_w="$(dwidth "$timing_str")"
+      pad=$(( TERM_COLS - left_w - timing_w ))
+      if [ "$pad" -ge 2 ]; then
+        printf '    %b%s%b  %b%s %-4s%b  %s%b%s%b%*s%b%s%b\n' \
+          "$C_MUTED" "$prefix" "$NC" \
+          "$col" "$glyph" "$status" "$NC" \
+          "$title" "$extra_col" "$extra_plain" "$NC" \
+          "$pad" "" "$C_MUTED" "$timing_str" "$NC" >&3
+      else
+        printf '    %b%s%b  %b%s %-4s%b  %s%b%s%b  %b(%s)%b\n' \
+          "$C_MUTED" "$prefix" "$NC" \
+          "$col" "$glyph" "$status" "$NC" \
+          "$title" "$extra_col" "$extra_plain" "$NC" \
+          "$C_MUTED" "$timing_str" "$NC" >&3
+      fi
+    else
+      printf '    %b%s%b  %b%s %-4s%b  %s%b%s%b\n' \
+        "$C_MUTED" "$prefix" "$NC" \
+        "$col" "$glyph" "$status" "$NC" \
+        "$title" "$extra_col" "$extra_plain" "$NC" >&3
+    fi
+  else
+    local timing_suffix=""
+    [ -n "$timing_str" ] && timing_suffix=" (${timing_str})"
+    printf '  %b%s%b %b%-5s%b %s%b%s%b%b%s%b\n' \
+      "$C_MUTED" "$prefix" "$NC" \
+      "$col" "$status" "$NC" \
+      "$title" "$extra_col" "$extra_plain" "$NC" \
+      "$C_MUTED" "$timing_suffix" "$NC" >&3
+  fi
+}
+
 mark_step_failed() {
+  show_cursor
+  clear_progress
   [ -n "$STEP_TITLE" ] || return 0
   local elapsed=$((SECONDS - STEP_T0)) timing=""
-  [ "$elapsed" -ge 1 ] && timing=" ($(fmt_secs "$elapsed"))"
-  clear_progress
-  printf '  [%02d/%02d] %bFAIL %b %s%s\n' \
-    "$STEP_INDEX" "$STEP_TOTAL" "$C_ERR" "$NC" "$STEP_TITLE" "$timing" >&3
+  [ "$elapsed" -ge 1 ] && timing="$(fmt_secs "$elapsed")"
+  render_step_outcome "$STEP_INDEX" "$STEP_TOTAL" "FAIL" "✖" "$C_ERR" "$STEP_TITLE" "" "" "$timing"
   STEP_TITLE=""
 }
 
@@ -408,6 +900,7 @@ die() {
     printf '%s\n' "$msg" >"$FATAL_REPORTED_FILE" 2>/dev/null || true
     exit "$rc"
   fi
+  show_cursor
   if [ "${BASHPID:-$$}" = "$$" ]; then
     mark_step_failed
   else
@@ -416,12 +909,11 @@ die() {
   if [ "$OPT_VERBOSE" -eq 0 ] && [ "${BASHPID:-$$}" = "$$" ]; then
     render_warnings
   fi
-  err_ui ""
-  err_ui "${C_ERR}${BOLD}ERROR${NC}"
+  err_section "ERROR" "$C_ERR"
   err_kv "Step" "$CURRENT_STEP" "$C_ERR"
   err_kv "Message" "$msg" "$C_ERR"
   render_log_tail
-  err_kv "Error log" "${LOG_FILE:-$LOG_HINT}" "$BOLD"
+  err_kv_raw "Error log" "${LOG_FILE:-$LOG_HINT}" "$BOLD"
   err_ui ""
   exit "$rc"
 }
@@ -436,39 +928,59 @@ step() {
   STEP_SKIPPED=0
   STEP_SKIP_REASON=""
   log "=== STEP ${STEP_INDEX}/${STEP_TOTAL}: $1 ==="
+  local prefix
+  prefix="$(printf '[%02d/%02d]' "$STEP_INDEX" "$STEP_TOTAL")"
   if [ "$TTY" -eq 1 ] && [ "$OPT_VERBOSE" -eq 0 ] && [ "$OPT_DRY_RUN" -eq 0 ]; then
-    printf '  [%02d/%02d] %bRUN  %b %s' "$STEP_INDEX" "$STEP_TOTAL" "$C_INFO" "$NC" "$1" >&3
-    STEP_LIVE=1
+    local frame="⠋"
+    [ "$USE_UNICODE" -eq 1 ] || frame="*"
+    spin_draw "$frame" "$prefix" "$1" "" ""
   elif [ "$OPT_DRY_RUN" -eq 0 ] || [ "$OPT_VERBOSE" -eq 1 ]; then
-    printf '  [%02d/%02d] %bRUN  %b %s\n' "$STEP_INDEX" "$STEP_TOTAL" "$C_INFO" "$NC" "$1" >&3
+    if [ "$USE_UNICODE" -eq 1 ]; then
+      printf '    %b%s%b  %b▸ RUN %b  %s\n' "$C_MUTED" "$prefix" "$NC" "$C_INFO" "$NC" "$1" >&3
+    else
+      printf '  %b%s%b %bRUN  %b %s\n' "$C_MUTED" "$prefix" "$NC" "$C_INFO" "$NC" "$1" >&3
+    fi
   fi
 }
 
 step_finish() {
   [ -n "$STEP_TITLE" ] || return 0
-  local elapsed=$((SECONDS - STEP_T0)) status="DONE" col="$C_OK" timing="" extra=""
+  local elapsed=$((SECONDS - STEP_T0)) status="DONE" glyph="✔" col="$C_OK"
+  local timing="" extra_plain="" extra_col=""
+  local step_warn_count=$(( ${#WARNINGS[@]} - STEP_WARNINGS ))
   if [ "$OPT_DRY_RUN" -eq 1 ]; then
     status="PLAN"
+    glyph="○"
     col="$C_INFO"
   elif [ "$elapsed" -ge 1 ]; then
-    timing=" ($(fmt_secs "$elapsed"))"
+    timing="$(fmt_secs "$elapsed")"
   fi
   if [ "$STEP_SKIPPED" -eq 1 ]; then
     status="SKIP"
+    glyph="–"
     col="$C_MUTED"
     STEP_SKIP_COUNT=$((STEP_SKIP_COUNT + 1))
-    [ -n "$STEP_SKIP_REASON" ] && extra=" - $STEP_SKIP_REASON"
-  elif [ "${#WARNINGS[@]}" -gt "$STEP_WARNINGS" ]; then
+    if [ -n "$STEP_SKIP_REASON" ]; then
+      if [ "$USE_UNICODE" -eq 1 ]; then
+        extra_plain=" — $STEP_SKIP_REASON"
+      else
+        extra_plain=" - $STEP_SKIP_REASON"
+      fi
+      extra_col="$C_MUTED"
+    fi
+  elif [ "$step_warn_count" -gt 0 ]; then
     status="NOTE"
+    glyph="!"
     col="$C_WARN"
     STEP_DONE_COUNT=$((STEP_DONE_COUNT + 1))
     STEP_NOTE_COUNT=$((STEP_NOTE_COUNT + 1))
+    extra_plain=" ($(pluralize "$step_warn_count" warning))"
+    extra_col="$C_WARN"
   else
     STEP_DONE_COUNT=$((STEP_DONE_COUNT + 1))
   fi
   clear_progress
-  printf '  [%02d/%02d] %b%-5s%b %s%s%s\n' \
-    "$STEP_INDEX" "$STEP_TOTAL" "$col" "$status" "$NC" "$STEP_TITLE" "$extra" "$timing" >&3
+  render_step_outcome "$STEP_INDEX" "$STEP_TOTAL" "$status" "$glyph" "$col" "$STEP_TITLE" "$extra_plain" "$extra_col" "$timing"
   STEP_TITLE=""
   return 0
 }
@@ -486,6 +998,7 @@ on_error() {
   fi
   init_fds
   ensure_log
+  show_cursor
   mark_step_failed
   if [ -n "$FATAL_REPORTED_FILE" ] && [ -s "$FATAL_REPORTED_FILE" ]; then
     subshell_msg="$(cat "$FATAL_REPORTED_FILE" 2>/dev/null || true)"
@@ -495,8 +1008,7 @@ on_error() {
   if [ "$OPT_VERBOSE" -eq 0 ]; then
     render_warnings
   fi
-  err_ui ""
-  err_ui "${C_ERR}${BOLD}ERROR${NC}"
+  err_section "ERROR" "$C_ERR"
   err_kv "Step" "$CURRENT_STEP" "$C_ERR"
   if [ -n "$subshell_msg" ]; then
     err_kv "Message" "$subshell_msg" "$C_ERR"
@@ -508,14 +1020,33 @@ on_error() {
     err_kv "Command" "$cmd" "$C_MUTED"
   fi
   render_log_tail
-  err_kv "Error log" "${LOG_FILE:-$LOG_HINT}" "$BOLD"
+  err_kv_raw "Error log" "${LOG_FILE:-$LOG_HINT}" "$BOLD"
   err_ui ""
   exit "$rc"
 }
 trap 'on_error $? $LINENO "$BASH_COMMAND" "${BASH_SOURCE[0]:-ubuntu-setup.sh}"' ERR
 
+on_interrupt() {
+  local sig="$1" rc="$2"
+  trap - INT TERM ERR
+  if [ -n "${SPIN_CHILD_PID:-}" ]; then
+    kill "$SPIN_CHILD_PID" 2>/dev/null || true
+    wait "$SPIN_CHILD_PID" 2>/dev/null || true
+    SPIN_CHILD_PID=""
+  fi
+  show_cursor
+  clear_progress
+  log "INTERRUPTED: signal=${sig} step=${CURRENT_STEP}"
+  err_section "INTERRUPTED (${sig})" "$C_WARN"
+  err_kv "Step" "$CURRENT_STEP" "$C_WARN"
+  [ -n "${LOG_FILE:-}" ] && err_kv_raw "Log" "$LOG_FILE" "$C_MUTED"
+  err_ui ""
+  exit "$rc"
+}
+
 cleanup() {
   if [ "${BASHPID:-$$}" = "$$" ]; then
+    show_cursor
     [ -n "${SWAPFILE_STAGING:-}" ] && rm -f -- "$SWAPFILE_STAGING" 2>/dev/null || true
     [ -n "$RUN_STATE_DIR" ] && rm -rf -- "$RUN_STATE_DIR" 2>/dev/null || true
   fi
@@ -579,14 +1110,61 @@ run_spin() {
   spin "$@"
 }
 
-# Run a long command synchronously with full output captured to the log file.
+# Run a long command with full output captured to the log file and an animated,
+# non-wrapping progress line on interactive terminals.
 spin() {
   local msg="$1"; shift
   local rc=0 started=$SECONDS elapsed=0
   LAST_FAILED_CMD=""
-  detail "$msg"
   log "+ $*"
-  call_logged "$@" || rc=$?
+
+  if [ "$TTY" -eq 0 ] || [ "$OPT_VERBOSE" -eq 1 ]; then
+    detail "$msg"
+    call_logged "$@" || rc=$?
+    elapsed=$((SECONDS - started))
+    if [ "$rc" -eq 0 ]; then
+      [ "$elapsed" -ge 5 ] && log "[done] $msg (${elapsed}s)"
+    else
+      LAST_FAILED_CMD="$*"
+      log "  ! exited $rc ($msg)"
+    fi
+    return "$rc"
+  fi
+
+  log "[detail] $msg"
+  local prefix title clock_t0 frame_count i=0 display_elapsed
+  if [ -n "$STEP_TITLE" ]; then
+    prefix="$(printf '[%02d/%02d]' "$STEP_INDEX" "$STEP_TOTAL")"
+    title="$STEP_TITLE"
+    clock_t0="$STEP_T0"
+  else
+    prefix="[pre]  "
+    title=""
+    clock_t0="$started"
+  fi
+  if [ "$USE_UNICODE" -eq 1 ]; then
+    frame_count=${#SPIN_FRAMES_UNICODE[@]}
+  else
+    frame_count=${#SPIN_FRAMES_ASCII[@]}
+  fi
+
+  hide_cursor
+  ( trap - ERR; call_logged "$@" ) &
+  SPIN_CHILD_PID=$!
+  while kill -0 "$SPIN_CHILD_PID" 2>/dev/null; do
+    display_elapsed=$((SECONDS - clock_t0))
+    if [ "$USE_UNICODE" -eq 1 ]; then
+      spin_draw "${SPIN_FRAMES_UNICODE[$((i % frame_count))]}" "$prefix" "$title" "$msg" "$display_elapsed"
+    else
+      spin_draw "${SPIN_FRAMES_ASCII[$((i % frame_count))]}" "$prefix" "$title" "$msg" "$display_elapsed"
+    fi
+    i=$((i + 1))
+    sleep 0.15 2>/dev/null || sleep 1
+  done
+  wait "$SPIN_CHILD_PID" || rc=$?
+  SPIN_CHILD_PID=""
+  show_cursor
+
   elapsed=$((SECONDS - started))
   if [ "$rc" -eq 0 ]; then
     [ "$elapsed" -ge 5 ] && log "[done] $msg (${elapsed}s)"
@@ -763,44 +1341,79 @@ ssh_count_keys() {
 # -----------------------------------------------------------------------------
 # Usage and CLI parsing
 # -----------------------------------------------------------------------------
+usage_opt() {
+  local flag="$1" desc="$2"
+  printf '  %b%-35s%b %s\n' "$C_INFO" "$flag" "$NC" "$desc" >&3
+}
+
 usage() {
   init_fds
   setup_colors
-  ui "${BOLD}${SCRIPT_NAME}${NC} v${SCRIPT_VERSION}"
-  ui "Usage: sudo bash ubuntu-setup.sh [options]"
+  ui "${C_TITLE}${SCRIPT_NAME}${NC} ${C_MUTED}v${SCRIPT_VERSION}${NC}"
+  ui "${C_MUTED}Unattended Debian/Ubuntu bootstrap for VPSs, VMs, CTs, servers, and laptops.${NC}"
   ui ""
-  ui "Options:"
-  ui "  --skip=a,b                          Skip components (see --list)."
-  ui "  --list                              List skippable components and exit."
-  ui "  --dry-run                           Preview without applying changes."
-  ui "  --username=NAME                     Login account (default: root)."
-  ui "  --pubkey=KEY                        Append an SSH public key."
-  ui "  --ssh-key-only                      Require SSH keys; disable SSH passwords."
-  ui "  --ssh-port=N                        Change SSH port (default: preserve existing)."
-  ui "  --local                             Allow LAN SSH passwords on physical desktops/laptops."
-  ui "  --lockdown-interface=IFACE[,IFACE]  Block public ingress before container NAT."
-  ui "  --ssh-allow=CIDR[,CIDR]|none        IPv4 SSH sources for lockdown mode."
-  ui "  --help                              Show this help."
-  ui "  --version                           Show version."
+  ui "${C_ACCENT}${BOLD}Usage${NC}"
+  ui "  sudo bash ubuntu-setup.sh [options]"
   ui ""
-  ui "Example: sudo bash ubuntu-setup.sh --skip=ssh,fail2ban"
-  ui "Logs: /var/log/server-init/ubuntu-setup-<timestamp>-<pid>.log (or /tmp fallback)."
+  ui "${C_ACCENT}${BOLD}Selection & mode${NC}"
+  usage_opt "--skip=a,b" "Skip components (see --list)."
+  usage_opt "--list" "List skippable components and exit."
+  usage_opt "--dry-run" "Preview without applying changes."
+  ui ""
+  ui "${C_ACCENT}${BOLD}Access & SSH${NC}"
+  usage_opt "--username=NAME" "Login account (default: root)."
+  usage_opt "--pubkey=KEY" "Append an SSH public key."
+  usage_opt "--ssh-key-only" "Require SSH keys; disable SSH passwords."
+  usage_opt "--ssh-port=N" "Change SSH port (default: preserve existing)."
+  usage_opt "--local" "Allow LAN SSH passwords on physical desktops/laptops."
+  ui ""
+  ui "${C_ACCENT}${BOLD}Public-interface lockdown${NC}"
+  usage_opt "--lockdown-interface=IFACE[,IFACE]" "Block public ingress before container NAT."
+  usage_opt "--ssh-allow=CIDR[,CIDR]|none" "IPv4 SSH sources for lockdown mode."
+  ui ""
+  ui "${C_ACCENT}${BOLD}General${NC}"
+  usage_opt "--help" "Show this help."
+  usage_opt "--version" "Show version."
+  ui ""
+  ui "${C_ACCENT}${BOLD}Examples${NC}"
+  ui "  sudo bash ubuntu-setup.sh --dry-run"
+  ui "  sudo bash ubuntu-setup.sh --skip=ssh,fail2ban"
+  ui ""
+  ui "${C_MUTED}Logs: /var/log/server-init/ubuntu-setup-<timestamp>-<pid>.log (or /tmp fallback).${NC}"
   exit 0
 }
 
 list_components() {
   init_fds
   setup_colors
-  ui "${BOLD}Skippable components${NC}"
-  local entry name desc
+  ui "${C_TITLE}${SCRIPT_NAME}${NC} ${C_MUTED}v${SCRIPT_VERSION}${NC}"
+  ui "${C_ACCENT}${BOLD}Skippable components${NC} ${C_MUTED}(in execution order)${NC}"
+  ui ""
+  local entry name desc avail out first
+  avail=$(( TERM_COLS - 16 ))
+  [ "$avail" -ge 24 ] || avail=24
   for entry in "${COMPONENTS[@]}"; do
     name="${entry%%:*}"
     desc="${entry#*:}"
-    printf '  %b%-12s%b %s\n' "$BOLD" "$name" "$NC" "$desc" >&3
+    if [ "$TTY" -eq 1 ] && [ "$(dwidth "$desc")" -gt "$avail" ]; then
+      first=1
+      while IFS= read -r out; do
+        if [ "$first" -eq 1 ]; then
+          printf '  %b%-12s%b  %s\n' "${C_INFO}${BOLD}" "$name" "$NC" "$out" >&3
+          first=0
+        else
+          printf '  %-12s  %s\n' "" "$out" >&3
+        fi
+      done < <(wrap_text "$avail" "$desc")
+    else
+      printf '  %b%-12s%b  %s\n' "${C_INFO}${BOLD}" "$name" "$NC" "$desc" >&3
+    fi
   done
   ui ""
-  ui "Usage: --skip=ssh,fail2ban"
-  ui "Shared prerequisites (curl, CA certificates) are checked before components run."
+  ui "${C_ACCENT}${BOLD}Usage${NC}"
+  ui "  sudo bash ubuntu-setup.sh --skip=ssh,fail2ban"
+  ui ""
+  ui "${C_MUTED}Shared prerequisites (curl, CA certificates) are checked before components run.${NC}"
   exit 0
 }
 
@@ -1069,6 +1682,7 @@ wait_for_system_ready() {
     if [ "$waited" -eq 0 ]; then
       detail "Waiting for another package manager to release the apt lock"
     fi
+    preflight_status "Waiting for apt lock (${waited}s/${timeout}s)"
     if [ "$waited" -ge "$timeout" ]; then
       die "Package manager still busy after ${timeout}s. Let it finish before retrying."
     fi
@@ -1112,6 +1726,7 @@ ensure_clock() {
   local waited=0
   while [ "$waited" -lt 20 ]; do
     [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null || echo no)" = "yes" ] && break
+    preflight_status "Waiting for clock sync (${waited}s/20s)"
     sleep 2
     waited=$((waited + 2))
   done
@@ -1225,6 +1840,7 @@ preflight() {
 
   banner
   flush_deprecation_warnings
+  preflight_status "Checking access, network, and prerequisites"
   resolve_local_access
 
   if in_container; then
@@ -1239,7 +1855,11 @@ preflight() {
   ensure_clock
   bootstrap_packages
 
-  if [ -n "$OPT_LOCKDOWN_INTERFACES" ]; then configure_ingress_guard; fi
+  if [ -n "$OPT_LOCKDOWN_INTERFACES" ]; then
+    preflight_status "Configuring public ingress lockdown"
+    configure_ingress_guard
+  fi
+  clear_progress
 }
 
 detect_instance() {
@@ -1287,26 +1907,126 @@ detect_instance() {
 }
 
 banner() {
-  local mem_total disk_free skip_list="" name mode="APPLY" mode_col="$C_OK"
+  local mem_total disk_free skip_list="" mod_list="" name
+  local mode="APPLY" mode_col="$C_OK" mode_badge="$C_BADGE_OK"
+  local host_str platform_str cpus plan_str
   mem_total="$(awk '/MemTotal/ {printf "%.1f GiB", $2/1024/1024}' /proc/meminfo 2>/dev/null || echo unknown)"
   disk_free="$(df -Ph / 2>/dev/null | awk 'NR==2 {print $4 " free / " $2}' || echo unknown)"
+  cpus="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo '?')"
+  host_str="$(host_name)"
   if [ "$OPT_DRY_RUN" -eq 1 ]; then
     mode="DRY-RUN"
     mode_col="$C_INFO"
+    mode_badge="$C_BADGE_INFO"
   fi
   detect_instance
+  if [ -n "$INSTANCE_PLATFORM" ] && [ "$INSTANCE_PLATFORM" != "Unknown" ] && [ "$INSTANCE_PLATFORM" != "$INSTANCE_TYPE" ]; then
+    platform_str="${INSTANCE_TYPE} (${INSTANCE_PLATFORM})"
+  else
+    platform_str="${INSTANCE_TYPE}"
+  fi
 
-  ui "${BOLD}${SCRIPT_NAME} v${SCRIPT_VERSION}${NC} ${mode_col}[${mode}]${NC}"
-  kv "Host" "$(host_name) | ${OS_PRETTY} | ${INSTANCE_TYPE} (${INSTANCE_PLATFORM})"
-  kv "System" "kernel $(uname -r) | ${ARCH} | ${mem_total} RAM | $(getconf _NPROCESSORS_ONLN 2>/dev/null || echo '?') CPUs | ${disk_free}"
-  kv "Plan" "${#TO_RUN[@]}/${#COMPONENTS[@]} components | account=${OPT_USERNAME} | ssh=${OPT_SSH_PORT} | tz=${OPT_TIMEZONE}"
   for name in ${SKIPPED[@]+"${SKIPPED[@]}"}; do
     skip_list="${skip_list}${skip_list:+, }$name"
   done
-  if [ -n "$skip_list" ]; then
-    kv "Skipped" "$skip_list" "$C_MUTED"
+
+  local sep=" | "
+  [ "$USE_UNICODE" -eq 1 ] && sep=" · "
+  local -a mods=()
+  [ "$OPT_SSH_KEY_ONLY" -eq 1 ] && mods+=("ssh-key-only")
+  [ "$OPT_LOCAL" -eq 1 ] && mods+=("local-lan-ssh")
+  if [ -n "$OPT_LOCKDOWN_INTERFACES" ]; then
+    mods+=("lockdown=${OPT_LOCKDOWN_INTERFACES} (ssh=${OPT_SSH_ALLOW})")
   fi
-  kv "Log" "${LOG_FILE:-$LOG_HINT}" "$C_MUTED"
+  [ -n "$OPT_AUTO_REBOOT" ] && mods+=("auto-reboot=${OPT_AUTO_REBOOT}")
+  [ "$OPT_RESET_FIREWALL" -eq 1 ] && mods+=("reset-firewall")
+  [ "$OPT_REMOVE_SNAPD" -eq 1 ] && mods+=("remove-snapd")
+  for name in ${mods[@]+"${mods[@]}"}; do
+    mod_list="${mod_list}${mod_list:+$sep}$name"
+  done
+
+  if [ "$USE_UNICODE" -eq 1 ]; then
+    local inner=$(( TERM_COLS - 4 ))
+    local content_w=$(( inner - 4 ))
+    local badge_text=" ${mode} "
+    [ -n "$mode_badge" ] || badge_text="[${mode}]"
+    local badge_w
+    badge_w="$(dwidth "$badge_text")"
+
+    local title_plain="${SCRIPT_NAME}" ver_plain="v${SCRIPT_VERSION}"
+    local title_w ver_w left_w max_left gap rule_top
+    title_w="$(dwidth "$title_plain")"
+    ver_w="$(dwidth "$ver_plain")"
+    left_w=$(( title_w + 2 + ver_w ))
+    max_left=$(( content_w - badge_w - 1 ))
+    rule_top="$(repeat_str "─" "$inner")"
+
+    ui ""
+    printf '  %b╭%s╮%b\n' "$C_RULE" "$rule_top" "$NC" >&3
+    if [ "$left_w" -le "$max_left" ]; then
+      gap=$(( content_w - left_w - badge_w ))
+      printf '  %b│%b  %b%s%b  %b%s%b%*s%b%s%b  %b│%b\n' \
+        "$C_RULE" "$NC" \
+        "$C_TITLE" "$title_plain" "$NC" \
+        "$C_MUTED" "$ver_plain" "$NC" \
+        "$gap" "" \
+        "$mode_badge" "$badge_text" "$NC" \
+        "$C_RULE" "$NC" >&3
+    else
+      local left_fit
+      left_fit="$(truncate_text "${title_plain} ${ver_plain}" "$max_left")"
+      gap=$(( content_w - $(dwidth "$left_fit") - badge_w ))
+      [ "$gap" -ge 1 ] || gap=1
+      printf '  %b│%b  %b%s%b%*s%b%s%b  %b│%b\n' \
+        "$C_RULE" "$NC" \
+        "$C_TITLE" "$left_fit" "$NC" \
+        "$gap" "" \
+        "$mode_badge" "$badge_text" "$NC" \
+        "$C_RULE" "$NC" >&3
+    fi
+
+    local sub_plain="${host_str} · ${OS_PRETTY}"
+    local sub_fit sub_pad
+    sub_fit="$(truncate_text "$sub_plain" "$content_w")"
+    sub_pad=$(( content_w - $(dwidth "$sub_fit") ))
+    [ "$sub_pad" -ge 0 ] || sub_pad=0
+    printf '  %b│%b  %b%s%b%*s  %b│%b\n' \
+      "$C_RULE" "$NC" \
+      "$C_ACCENT" "$sub_fit" "$NC" \
+      "$sub_pad" "" \
+      "$C_RULE" "$NC" >&3
+    printf '  %b╰%s╯%b\n' "$C_RULE" "$rule_top" "$NC" >&3
+
+    log "[info] Host: ${host_str} | ${OS_PRETTY} | ${platform_str}"
+    ui_section "Overview" "$C_ACCENT"
+    kv "Instance" "$platform_str"
+    kv "Hardware" "kernel $(uname -r) · ${ARCH} · ${mem_total} RAM · ${cpus} CPUs"
+    kv "Storage" "$disk_free"
+    plan_str="${#TO_RUN[@]} of ${#COMPONENTS[@]} components · account ${OPT_USERNAME} · SSH ${OPT_SSH_PORT} · tz ${OPT_TIMEZONE}"
+    [ -n "$OPT_HOSTNAME" ] && plan_str="${plan_str} · host ${OPT_HOSTNAME}"
+    kv "Plan" "$plan_str"
+    if [ -n "$mod_list" ]; then
+      kv "Options" "$mod_list" "$C_INFO"
+    fi
+    if [ -n "$skip_list" ]; then
+      kv "Skipped" "$skip_list" "$C_MUTED"
+    fi
+    kv_raw "Log" "${LOG_FILE:-$LOG_HINT}" "$C_MUTED"
+  else
+    ui "${BOLD}${SCRIPT_NAME} v${SCRIPT_VERSION}${NC} ${mode_col}[${mode}]${NC}"
+    kv "Host" "${host_str} | ${OS_PRETTY} | ${platform_str}"
+    kv "System" "kernel $(uname -r) | ${ARCH} | ${mem_total} RAM | ${cpus} CPUs | ${disk_free}"
+    plan_str="${#TO_RUN[@]}/${#COMPONENTS[@]} components | account=${OPT_USERNAME} | ssh=${OPT_SSH_PORT} | tz=${OPT_TIMEZONE}"
+    [ -n "$OPT_HOSTNAME" ] && plan_str="${plan_str} | host=${OPT_HOSTNAME}"
+    kv "Plan" "$plan_str"
+    if [ -n "$mod_list" ]; then
+      kv "Options" "$mod_list" "$C_INFO"
+    fi
+    if [ -n "$skip_list" ]; then
+      kv "Skipped" "$skip_list" "$C_MUTED"
+    fi
+    kv_raw "Log" "${LOG_FILE:-$LOG_HINT}" "$C_MUTED"
+  fi
 }
 
 fmt_secs() {
@@ -1319,11 +2039,15 @@ fmt_secs() {
 }
 
 summary() {
-  local elapsed=$((SECONDS - START_TIME)) status_label="COMPLETE" col="$C_OK" skip_list="" item
+  local elapsed=$((SECONDS - START_TIME)) status_label="COMPLETE" status_glyph="✔" col="$C_OK" skip_list="" item
+  local warn_str
+  warn_str="$(pluralize "${#WARNINGS[@]}" warning)"
   if [ "$OPT_DRY_RUN" -eq 1 ]; then
     status_label="PREVIEW"
+    status_glyph="○"
     col="$C_INFO"
   elif [ "${#WARNINGS[@]}" -gt 0 ]; then
+    status_glyph="!"
     col="$C_WARN"
   fi
 
@@ -1331,13 +2055,21 @@ summary() {
     render_warnings
   fi
 
-  ui ""
-  ui "${BOLD}Summary${NC}"
+  ui_section "Summary" "$col"
   if [ "$OPT_DRY_RUN" -eq 1 ]; then
-    kv "Status" "${status_label} (${STEP_DONE_COUNT} planned, ${STEP_SKIP_COUNT} auto-skipped, ${#WARNINGS[@]} warnings) in $(fmt_secs "$elapsed")" "$col"
-    kv "Changes" "None (dry-run)" "$C_INFO"
+    if [ "$USE_UNICODE" -eq 1 ]; then
+      kv "Status" "${status_glyph} ${status_label} · ${STEP_DONE_COUNT} planned, ${STEP_SKIP_COUNT} auto-skipped, ${warn_str} · $(fmt_secs "$elapsed")" "${col}${BOLD}"
+      kv "Changes" "None (dry-run — no system changes were applied)" "$C_INFO"
+    else
+      kv "Status" "${status_label} (${STEP_DONE_COUNT} planned, ${STEP_SKIP_COUNT} auto-skipped, ${warn_str}) in $(fmt_secs "$elapsed")" "$col"
+      kv "Changes" "None (dry-run)" "$C_INFO"
+    fi
   else
-    kv "Status" "${status_label} (${STEP_TOTAL} steps: ${STEP_DONE_COUNT} done, ${STEP_SKIP_COUNT} skipped, ${#WARNINGS[@]} warnings) in $(fmt_secs "$elapsed")" "$col"
+    if [ "$USE_UNICODE" -eq 1 ]; then
+      kv "Status" "${status_glyph} ${status_label} · ${STEP_DONE_COUNT} done, ${STEP_SKIP_COUNT} skipped, ${warn_str} · $(fmt_secs "$elapsed")" "${col}${BOLD}"
+    else
+      kv "Status" "${status_label} ($(pluralize "$STEP_TOTAL" step): ${STEP_DONE_COUNT} done, ${STEP_SKIP_COUNT} skipped, ${warn_str}) in $(fmt_secs "$elapsed")" "$col"
+    fi
   fi
   for item in ${SKIPPED[@]+"${SKIPPED[@]}"}; do
     skip_list="${skip_list}${skip_list:+, }$item"
@@ -1346,9 +2078,23 @@ summary() {
     kv "Excluded" "$skip_list" "$C_MUTED"
   fi
   if [ "$OPT_DRY_RUN" -eq 0 ] && [ -n "$PUBLIC_IP" ]; then
-    kv "SSH" "ssh -p ${OPT_SSH_PORT} ${OPT_USERNAME}@${PUBLIC_IP}" "$C_INFO"
+    kv_raw "SSH" "ssh -p ${OPT_SSH_PORT} ${OPT_USERNAME}@${PUBLIC_IP}" "$C_INFO"
+    if is_private_ip "$PUBLIC_IP"; then
+      if [ "$USE_UNICODE" -eq 1 ]; then
+        kv_note "Private address — reachable from this network only"
+      else
+        kv_note "Private address - reachable from this network only"
+      fi
+    fi
+    if [ -n "$OPT_LOCKDOWN_INTERFACES" ] && [ "$OPT_SSH_ALLOW" = "none" ]; then
+      kv_note "Public SSH is blocked by ingress lockdown (--ssh-allow=none)" "$C_WARN"
+    fi
   fi
-  kv "Log" "${LOG_FILE:-$LOG_HINT}" "$C_MUTED"
+  if [ "$OPT_DRY_RUN" -eq 0 ] && [ -f /var/run/reboot-required ]; then
+    kv "Reboot" "Recommended (/var/run/reboot-required is present)" "$C_WARN"
+  fi
+  kv_raw "Log" "${LOG_FILE:-$LOG_HINT}" "$C_MUTED"
+  if [ "$TTY" -eq 1 ]; then ui ""; fi
   log "RESULT: success steps=${STEP_TOTAL} done=${STEP_DONE_COUNT} skipped=${STEP_SKIP_COUNT} warnings=${#WARNINGS[@]} elapsed=${elapsed}s"
 }
 
@@ -3447,6 +4193,12 @@ main() {
   parse_args "$@"
   setup_colors
 
+  trap 'on_interrupt INT 130' INT
+  trap 'on_interrupt TERM 143' TERM
+  if [ "$TTY" -eq 1 ]; then
+    trap 'detect_width' WINCH
+  fi
+
   validate_args
   if [ "$OPT_DRY_RUN" -eq 0 ]; then
     [ "$(id -u)" -eq 0 ] || die "Must run as root."
@@ -3471,9 +4223,10 @@ main() {
     if [ "$OPT_VERBOSE" -eq 0 ]; then
       render_warnings
     fi
-    ui ""
+    ui_section "Summary" "$C_WARN"
     kv "Status" "NO-OP (all requested components were removed)" "$C_WARN"
-    kv "Log" "${LOG_FILE:-$LOG_HINT}" "$C_MUTED"
+    kv_raw "Log" "${LOG_FILE:-$LOG_HINT}" "$C_MUTED"
+    if [ "$TTY" -eq 1 ]; then ui ""; fi
     log "RESULT: noop warnings=${#WARNINGS[@]}"
     exit 0
   fi
@@ -3481,8 +4234,7 @@ main() {
   preflight
   resolve_user_home
 
-  ui ""
-  ui "${BOLD}Steps${NC}"
+  ui_section "Steps" "$C_ACCENT"
   local name
   for name in "${TO_RUN[@]}"; do
     "fn_${name}"

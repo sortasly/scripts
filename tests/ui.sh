@@ -70,7 +70,7 @@ summary
 exec 3>&1
 
 # Non-TTY output stays clean ASCII with no ANSI escapes and no leaked details.
-if grep -qE 'INTERNAL DETAIL|UNPROVEN INSTALL|\x1b|╭|╰|─' "$test_dir/out.txt"; then exit 1; fi
+if grep -qE "INTERNAL DETAIL|UNPROVEN INSTALL|"$'\033'"|╭|╰|─" "$test_dir/out.txt"; then exit 1; fi
 assert test "$(grep -c 'disconnecting' "$test_dir/out.txt")" = 1
 assert grep -q 'SKIP' "$test_dir/out.txt"
 assert grep -q 'PLAN' "$test_dir/out.txt"
@@ -81,6 +81,101 @@ assert grep -qF "$LOG_FILE" "$test_dir/out.txt"
 assert grep -q 'INTERNAL DETAIL MUST STAY IN LOG FILE' "$LOG_FILE"
 assert grep -q 'UNPROVEN INSTALL SUCCESS MUST STAY IN LOG FILE' "$LOG_FILE"
 echo 'PASS: clean ASCII console output, preview labels, single warning summary and file logging'
+
+# Interactive UTF-8 TTY layout: framed card with exact column widths, wrapped
+# warnings, active options, private-IP hint, and aligned step outcomes.
+for width in 76 44; do
+  STEP_INDEX=0 STEP_TITLE='' WARNINGS=() AUTO_SKIPPED=()
+  STEP_DONE_COUNT=0 STEP_SKIP_COUNT=0 STEP_NOTE_COUNT=0
+  TO_RUN=(base swap verify) SKIPPED=(ssh fail2ban) STEP_TOTAL=3
+  OPT_DRY_RUN=0 OPT_VERBOSE=0 OPT_SSH_KEY_ONLY=1
+  OPT_LOCKDOWN_INTERFACES='eth0' OPT_SSH_ALLOW='198.51.100.10/32'
+  TTY=1 USE_UNICODE=1 TERM_COLS="$width"
+  PUBLIC_IP='192.168.10.25'
+  exec 3>"$test_dir/tty-${width}.txt"
+  banner
+  ui_section 'Steps' "$C_ACCENT"
+  step 'Base packages'
+  detail 'VERBOSE DETAIL MUST STAY HIDDEN ON DEFAULT TTY'
+  step 'Swap'
+  step_skip 'Container: swap is managed by the host'
+  step 'Verify'
+  warn 'Verify a new SSH session before disconnecting this console.'
+  step_finish
+  summary
+  exec 3>&1
+  if grep -q 'VERBOSE DETAIL MUST STAY HIDDEN' "$test_dir/tty-${width}.txt"; then exit 1; fi
+  assert grep -q '╭' "$test_dir/tty-${width}.txt"
+  assert grep -q '╰' "$test_dir/tty-${width}.txt"
+  assert grep -q '✔ DONE' "$test_dir/tty-${width}.txt"
+  assert grep -q '– SKIP' "$test_dir/tty-${width}.txt"
+  assert grep -q '! NOTE' "$test_dir/tty-${width}.txt"
+  assert grep -q 'ssh-key-only' "$test_dir/tty-${width}.txt"
+  assert grep -q 'Private address' "$test_dir/tty-${width}.txt"
+  assert grep -qF "$LOG_FILE" "$test_dir/tty-${width}.txt"
+  # Every box line (top, body rows, bottom) must match TERM_COLS exactly.
+  box_lines=0
+  while IFS= read -r line; do
+    case "$line" in
+      *'╭'*|*'│'*|*'╰'*)
+        plain="$(strip_ansi "$line")"
+        assert test "$(dwidth "$plain")" = "$width"
+        box_lines=$((box_lines + 1))
+        ;;
+    esac
+  done <"$test_dir/tty-${width}.txt"
+  assert test "$box_lines" = 4
+done
+OPT_SSH_KEY_ONLY=0 OPT_LOCKDOWN_INTERFACES='' OPT_SSH_ALLOW='' PUBLIC_IP=''
+echo 'PASS: interactive UTF-8 TTY header geometry, aligned outcomes and responsive wrapping'
+
+# Non-UTF-8 locale disables Unicode even on a TTY; NO_COLOR suppresses escapes.
+(
+  TTY=1 LC_ALL=C LANG=C LC_CTYPE=''
+  if supports_unicode; then exit 1; fi
+  TTY=1 LC_ALL=en_US.UTF-8 TERM=xterm-256color
+  assert supports_unicode
+  TTY=1 TERM=dumb
+  if supports_unicode; then exit 1; fi
+  NO_COLOR=1 setup_colors
+  assert test -z "$C_OK"
+  assert test -z "$NC"
+)
+echo 'PASS: locale Unicode gating and NO_COLOR handling'
+
+# Verbose mode prints nested detail/ok/warn entries under the active step.
+STEP_INDEX=0 STEP_TITLE='' WARNINGS=() AUTO_SKIPPED=()
+STEP_DONE_COUNT=0 STEP_SKIP_COUNT=0 STEP_NOTE_COUNT=0
+STEP_TOTAL=1 OPT_DRY_RUN=0 OPT_VERBOSE=1 TTY=1 USE_UNICODE=1 TERM_COLS=80
+exec 3>"$test_dir/verbose.txt"
+step 'System update'
+detail 'Verbose detail line'
+ok 'Verbose ok line'
+warn 'Verbose warning line'
+step_finish
+exec 3>&1
+assert grep -q '│  · Verbose detail line' "$test_dir/verbose.txt"
+assert grep -q '│  ✔ Verbose ok line' "$test_dir/verbose.txt"
+assert grep -q '│  ! Verbose warning line' "$test_dir/verbose.txt"
+OPT_VERBOSE=0 TTY=0 USE_UNICODE=0
+echo 'PASS: verbose mode nests detail, ok and warning lines under each step'
+
+# Live TTY spinner logs command output, preserves exit codes, and restores cursor.
+STEP_INDEX=1 STEP_TOTAL=1 STEP_TITLE='Base packages' STEP_T0=$SECONDS
+TTY=1 USE_UNICODE=1 TERM_COLS=72 OPT_VERBOSE=0 OPT_DRY_RUN=0
+exec 3>"$test_dir/spin.txt"
+assert spin 'Fast passing command' bash -c 'echo spin-stdout-marker'
+spin_rc=0
+spin 'Failing spinner command' bash -c 'echo spin-fail-marker; exit 17' || spin_rc=$?
+clear_progress
+exec 3>&1
+assert test "$spin_rc" = 17
+assert test "$CURSOR_HIDDEN" = 0
+assert grep -q 'spin-stdout-marker' "$LOG_FILE"
+assert grep -q 'spin-fail-marker' "$LOG_FILE"
+assert grep -q 'exited 17' "$LOG_FILE"
+STEP_TITLE='' TTY=0 USE_UNICODE=0
+echo 'PASS: live spinner preserves exit codes, logs output and restores cursor'
 
 # Transaction warnings must still be visible when emitted by a subshell.
 exec 3>"$test_dir/subshell.txt"
@@ -100,4 +195,5 @@ fi
 assert grep -q 'Simulated catastrophic failure' "$test_dir/err.txt"
 assert grep -qF "$LOG_FILE" "$test_dir/err.txt"
 assert grep -q 'FATAL:.*Simulated catastrophic failure' "$LOG_FILE"
+assert test "$(awk '/Error log/ {print $NF}' "$test_dir/err.txt")" = "$LOG_FILE"
 echo 'PASS: fatal errors record to log file and show full absolute path'
