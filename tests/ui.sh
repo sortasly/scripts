@@ -113,14 +113,19 @@ for width in 76 44; do
   assert grep -q 'ssh-key-only' "$test_dir/tty-${width}.txt"
   assert grep -q 'Private address' "$test_dir/tty-${width}.txt"
   assert grep -qF "$LOG_FILE" "$test_dir/tty-${width}.txt"
-  # Every box line (top, body rows, bottom) must match TERM_COLS exactly.
+  # Every box line (top, body rows, bottom) must match TERM_COLS exactly, and
+  # wrapped step outcomes must not overflow TERM_COLS.
   box_lines=0
   while IFS= read -r line; do
-    case "$line" in
+    visible="${line##*$'\r'}"
+    plain="$(strip_ansi "$visible")"
+    case "$plain" in
       *'╭'*|*'│'*|*'╰'*)
-        plain="$(strip_ansi "$line")"
         assert test "$(dwidth "$plain")" = "$width"
         box_lines=$((box_lines + 1))
+        ;;
+      *'['[0-9][0-9]'/'[0-9][0-9]']'*|'                     '*)
+        assert test "$(dwidth "$plain")" -le "$width"
         ;;
     esac
   done <"$test_dir/tty-${width}.txt"
@@ -128,6 +133,35 @@ for width in 76 44; do
 done
 OPT_SSH_KEY_ONLY=0 OPT_LOCKDOWN_INTERFACES='' OPT_SSH_ALLOW='' PUBLIC_IP=''
 echo 'PASS: interactive UTF-8 TTY header geometry, aligned outcomes and responsive wrapping'
+
+# Read-only --only=verify renders AUDIT mode badge and non-modifying summary line.
+(
+  STEP_INDEX=0 STEP_TITLE='' WARNINGS=() AUTO_SKIPPED=()
+  STEP_DONE_COUNT=0 STEP_SKIP_COUNT=0 STEP_NOTE_COUNT=0
+  TO_RUN=(verify) SKIPPED=(update base ssh firewall fail2ban hardening tuning swap unattended)
+  STEP_TOTAL=1 OPT_DRY_RUN=0 OPT_VERBOSE=0 TTY=1 USE_UNICODE=1 TERM_COLS=76
+  exec 3>"$test_dir/audit.txt"
+  banner
+  step 'Verify access'
+  step_finish
+  summary
+  exec 3>&1
+  assert grep -q 'AUDIT' "$test_dir/audit.txt"
+  assert grep -q 'read-only compliance & drift verification' "$test_dir/audit.txt"
+)
+echo 'PASS: --only=verify renders AUDIT badge and read-only summary'
+
+# Multi-byte UTF-8 truncation and width calculation remain intact even under LC_ALL=C.
+(
+  USE_UNICODE=1
+  LC_ALL=C
+  sample='gw-01 · Debian — ⠋ running'
+  assert test "$(dwidth "$sample")" = 26
+  trunc="$(truncate_text "$sample" 10)"
+  assert test "$(dwidth "$trunc")" = 10
+  assert grep -q '·' <<<"$trunc"
+)
+echo 'PASS: multi-byte UTF-8 width and truncation stay intact under C locale'
 
 # Non-UTF-8 locale disables Unicode even on a TTY; NO_COLOR suppresses escapes.
 (

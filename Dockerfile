@@ -44,7 +44,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Units that either cannot work in a container or slow the boot to no purpose.
 # Leaving them enabled makes `systemctl` report a degraded system, which is
-# noise when you are trying to read setup.sh's own output.
+# noise when you are trying to read ubuntu-setup.sh's own output.
 RUN systemctl mask \
         dev-hugepages.mount \
         sys-fs-fuse-connections.mount \
@@ -59,6 +59,7 @@ RUN systemctl mask \
         console-getty.service
 
 # ubuntu-setup.sh writes run logs to /var/log/server-init and expects a writable /run.
+RUN install -d -m 0750 /var/log/server-init
 VOLUME [ "/sys/fs/cgroup" ]
 
 WORKDIR /opt/init-scripts

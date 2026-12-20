@@ -25,8 +25,23 @@ for value in "bad';touch /tmp/injected;#" '-host' 'host..name' 'host/name'; do
 done
 for value in ',' 'ssh,,base' '*'; do reject bash "$repo/lib/ubuntu-setup.sh" --dry-run --only="$value"; done
 for option in --skip= --ui= --only= --exclude= --base= --pubkey=; do reject bash "$repo/lib/ubuntu-setup.sh" --dry-run "$option"; done
+for option in --skip --only --exclude --ssh-port --username --pubkey; do
+  reject bash "$repo/lib/ubuntu-setup.sh" "$option"
+  reject bash "$repo/lib/ubuntu-setup.sh" "$option" --dry-run
+done
 for value in ',' 'ssh,,base' '*' 'dockre'; do reject bash "$repo/lib/ubuntu-setup.sh" --dry-run --skip="$value"; done
 reject bash "$repo/lib/ubuntu-setup.sh" --dry-run --skip=ssh --only=base
+reject bash "$repo/lib/ubuntu-setup.sh" --dry-run --username=abcdefghijklmnopqrstuvwxyz0123456
+(
+  parse_args --ssh-port 2222 --skip ssh,fail2ban --username deploy -n -v
+  validate_args
+  assert test "$OPT_SSH_PORT" = 2222
+  assert test "$OPT_USERNAME" = deploy
+  assert test "$OPT_DRY_RUN" = 1
+  assert test "$OPT_VERBOSE" = 1
+  reject is_enabled ssh
+  reject is_enabled fail2ban
+)
 
 # Removed software components and legacy module/UI flags are warned and ignored
 # so existing unattended workflows keep passing.
@@ -82,8 +97,8 @@ for removed in docker dokploy cloudflared bun; do
   if grep -qE "^[[:space:]]+${removed}[[:space:]]" "$test_dir/list"; then exit 1; fi
 done
 bash "$repo/lib/ubuntu-setup.sh" --help >"$test_dir/help"
-assert test "$(grep -c '^  --' "$test_dir/help")" = 12
-echo 'PASS: compact help and clean component list'
+assert test "$(grep -c '^  --' "$test_dir/help")" = 20
+echo 'PASS: complete help and clean component list'
 
 (
   step() { :; }
@@ -92,8 +107,9 @@ echo 'PASS: compact help and clean component list'
   parse_args --skip=ssh,firewall
   validate_args
   fn_base
-  if grep -qE '^(openssh-server|openssh-client|ufw)$' "$test_dir/base-packages"; then exit 1; fi
+  if grep -qE '^(openssh-server|openssh-client|ufw|apt-transport-https)$' "$test_dir/base-packages"; then exit 1; fi
   assert grep -qx curl "$test_dir/base-packages"
+  assert grep -qx bind9-dnsutils "$test_dir/base-packages"
   OPT_EXCLUDE='' OPT_EXCLUDE_CLEAN=''
   fn_base
   for package in openssh-server openssh-client ufw; do assert grep -qx "$package" "$test_dir/base-packages"; done
@@ -155,7 +171,7 @@ echo 'PASS: existing socket and current-session SSH ports retained without confi
   step() { :; }
   has_container_workloads() { return 1; }
   have() { return 0; }
-  ss() { printf 'udp UNCONN 0 0 0.0.0.0:68 0.0.0.0:*\nudp UNCONN 0 0 [::]:546 [::]:*\nudp UNCONN 0 0 0.0.0.0:123 0.0.0.0:*\ntcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:*\n'; }
+  ss() { printf 'udp UNCONN 0 0 0.0.0.0:68 0.0.0.0:*\nudp UNCONN 0 0 [::]:546 [::]:*\nudp UNCONN 0 0 0.0.0.0:123 0.0.0.0:*\nudp UNCONN 0 0 [::1]%%lo:323 [::]:*\ntcp LISTEN 0 128 [::ffff:127.0.0.1]:53 [::]:*\ntcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:*\n'; }
   ufw() { echo 'Status: inactive'; }
   run() { printf '%s\n' "$*" >>"$test_dir/firewall-commands"; }
   run_sh() { run "$@"; }
@@ -223,8 +239,10 @@ echo 'PASS: package contention times out without killing an updater; preview nev
   if grep -q '^#clear Unattended-Upgrade::Package-Blacklist' "$test_dir/unattended"; then exit 1; fi
   assert grep -q 'Automatic-Reboot "false"' "$test_dir/unattended"
   assert grep -q 'Remove-Unused-Dependencies "false"' "$test_dir/unattended"
+  assert grep -q '"\^runc\$";' "$test_dir/unattended"
+  assert grep -q '"\^docker\[\.\]io\$";' "$test_dir/unattended"
 )
-echo 'PASS: generated unattended policy preserves blacklist and disables reboot/removal'
+echo 'PASS: generated unattended policy preserves blacklist, anchors runtime regexes and disables reboot/removal'
 
 (
   in_container() { return 0; }
@@ -255,6 +273,160 @@ echo 'PASS: CT configuration excludes host-owned sysctls and module loading'
   assert grep -q 'systemctl mask sleep.target' "$test_dir/power-cmds"
 )
 echo 'PASS: unified power management (lid/sleep, CPU governor, Wi-Fi) applies on non-container hosts'
+
+# Cloud-init forced-exit root stub detection, unblocking, and key deduplication.
+(
+  OPT_DRY_RUN=0
+  OPT_USERNAME="$(id -un)"
+  SSH_USER_HOME="$test_dir/cloud-home"
+  mkdir -p "$SSH_USER_HOME/.ssh"
+  cat >"$SSH_USER_HOME/.ssh/authorized_keys" <<'EOF'
+no-port-forwarding,no-agent-forwarding,no-X11-forwarding,command="echo 'Please login as the user \"ubuntu\" rather than the user \"root\".';echo;sleep 10;exit 142" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyBlob12345 cloud@init
+EOF
+  assert test "$(ssh_count_keys)" = 0
+  assert test "$(ssh_count_cloudinit_stubs)" = 1
+  ssh_install_pubkey 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyBlob12345 admin@workstation'
+  assert test "$(ssh_count_keys)" = 1
+  assert test "$(ssh_count_cloudinit_stubs)" = 0
+  assert grep -q '^# disabled cloud-init login block' "$SSH_USER_HOME/.ssh/authorized_keys"
+  # Re-adding the same key blob with a different comment must not duplicate it.
+  ssh_install_pubkey 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyBlob12345 admin@other-host'
+  assert test "$(ssh_count_keys)" = 1
+)
+echo 'PASS: cloud-init forced-command root stub neutralised and identical key blobs deduplicated'
+
+# SSH AllowUsers / DenyUsers access policy detection.
+(
+  reject ssh_check_user_access_policy deploy $'allowusers ubuntu root\npubkeyauthentication yes' 1
+  reject ssh_check_user_access_policy deploy $'denyusers nobody deploy*\npubkeyauthentication yes' 1
+  ssh_check_user_access_policy deploy $'allowusers ubuntu deploy@192.168.*\npubkeyauthentication yes' 1
+  ssh_check_user_access_policy deploy $'denyusers deploy@203.0.113.9\npubkeyauthentication yes' 1
+)
+echo 'PASS: SSH AllowUsers and DenyUsers lockout policies detected accurately'
+
+# Hostname /etc/hosts idempotent replacement and FQDN short-alias emission.
+(
+  OPT_DRY_RUN=0
+  HOSTS_FILE="$test_dir/hosts"
+  printf '127.0.0.1\tlocalhost\n127.0.1.1\told-host\n' >"$HOSTS_FILE"
+  host_name() { echo "$OPT_HOSTNAME"; }
+  OPT_HOSTNAME="node01.lab.internal"
+  configure_hostname
+  assert test "$(grep -c '^127\.0\.1\.1' "$HOSTS_FILE")" = 1
+  assert grep -qE '^127\.0\.1\.1[[:space:]]+node01\.lab\.internal node01$' "$HOSTS_FILE"
+  OPT_HOSTNAME="node02"
+  configure_hostname
+  assert test "$(grep -c '^127\.0\.1\.1' "$HOSTS_FILE")" = 1
+  assert grep -qE '^127\.0\.1\.1[[:space:]]+node02$' "$HOSTS_FILE"
+)
+echo 'PASS: /etc/hosts updates replace stale 127.0.1.1 lines in place and include FQDN short alias'
+
+# Swap skips unsupported RAM/network filesystems before allocation.
+(
+  step() { :; }
+  STEP_SKIPPED=0 STEP_SKIP_REASON=""
+  in_container() { return 1; }
+  swapon() { return 0; }
+  awk() {
+    if [ "${2:-}" = /proc/meminfo ]; then echo 2048; else command awk "$@"; fi
+  }
+  df() { printf 'Avail\n20480\n'; }
+  findmnt() { echo overlay; }
+  OPT_DRY_RUN=0
+  fn_swap
+  assert test "$STEP_SKIPPED" = 1
+  assert grep -q 'overlay' <<<"$STEP_SKIP_REASON"
+)
+echo 'PASS: swap skips unsupported overlay/RAM filesystems cleanly'
+
+# Multi-source --pubkey: @file / path, github:USER, https:// URL, and fail-closed rejection.
+(
+  key1='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKeyOneBlob111111 user1@host'
+  key2='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKeyTwoBlob222222 user2@host'
+  printf '# team keys\r\n%s\r\n\r\n%s\r\n' "$key1" "$key2" >"$test_dir/team.pub"
+
+  parse_args --pubkey="@$test_dir/team.pub"
+  validate_args
+  assert test "$PUBKEY_MODE" = file
+  assert test "${#RESOLVED_PUBKEYS[@]}" = 2
+
+  parse_args --pubkey="$test_dir/team.pub"
+  validate_args
+  assert test "$PUBKEY_MODE" = file
+  assert test "${#RESOLVED_PUBKEYS[@]}" = 2
+
+  parse_args --pubkey=github:octocat
+  validate_args
+  assert test "$PUBKEY_MODE" = url
+  assert test "$PUBKEY_TARGET" = 'https://github.com/octocat.keys'
+
+  for bad_pubkey in \
+      'http://example.com/keys' \
+      'https://' \
+      'github:' \
+      'github:-bad' \
+      'github:bad--user' \
+      "@$test_dir/missing.pub" \
+      '/nonexistent/keys.pub'; do
+    OPT_PUBKEY="$bad_pubkey"
+    reject validate_pubkey_arg
+  done
+
+  printf '<html>not a key</html>\n' >"$test_dir/html.pub"
+  OPT_PUBKEY="@$test_dir/html.pub"
+  reject validate_pubkey_arg
+
+  curl() { printf '%s\n%s\n' "$key1" "$key2"; }
+  fetch_remote_pubkeys 'https://github.com/octocat.keys'
+  assert test "${#RESOLVED_PUBKEYS[@]}" = 2
+
+  OPT_DRY_RUN=0
+  OPT_USERNAME="$(id -un)"
+  SSH_USER_HOME="$test_dir/multi-home"
+  OPT_PUBKEY='github:octocat'
+  ssh_setup_keys
+  assert test "$(ssh_count_keys)" = 2
+
+  curl() { printf '<html>error page</html>\n'; }
+  reject fetch_remote_pubkeys 'https://example.com/keys'
+)
+echo 'PASS: multi-source --pubkey (@file, github:USER, https://) validates and fails closed'
+
+# Read-only --only=verify skips mutating preflight actions and detects sysctl drift.
+(
+  parse_args --only=verify
+  validate_args
+  plan_components
+  assert is_verify_only
+
+  OPT_DRY_RUN=1
+  detect_os() { OS_ID=ubuntu OS_BASE_ID=ubuntu OS_CODENAME=noble OS_PRETTY='Ubuntu 24.04'; }
+  discover_ssh_ports() { SSH_LISTEN_PORTS=22 OPT_SSH_PORT=22; }
+  banner() { :; }
+  wait_for_system_ready() { die 'verify-only waited for apt lock'; }
+  ensure_clock() { die 'verify-only mutated clock/NTP'; }
+  bootstrap_packages() { die 'verify-only attempted package bootstrap'; }
+  preflight
+
+  drift_warnings=()
+  warn() { drift_warnings+=("$*"); }
+  in_container() { return 1; }
+  SYSCTL_PROC_ROOT="$test_dir/proc-sys"
+  SYSCTL_DROPIN_DIR="$test_dir/sysctl.d"
+  mkdir -p "$SYSCTL_PROC_ROOT/net/ipv4" "$SYSCTL_PROC_ROOT/net/core" "$SYSCTL_DROPIN_DIR"
+  printf '1\n' >"$SYSCTL_PROC_ROOT/net/ipv4/tcp_syncookies"
+  printf '8192\n' >"$SYSCTL_PROC_ROOT/net/core/somaxconn"
+  printf 'net.ipv4.tcp_syncookies = 1\n' >"$SYSCTL_DROPIN_DIR/99-zzz-server-init-hardening.conf"
+  printf 'net.core.somaxconn = 4096\n' >"$SYSCTL_DROPIN_DIR/99-zzz-server-init-tuning.conf"
+  verify_sysctl_drift
+  assert test "${#drift_warnings[@]}" = 0
+
+  printf '0\n' >"$SYSCTL_PROC_ROOT/net/ipv4/tcp_syncookies"
+  printf '128\n' >"$SYSCTL_PROC_ROOT/net/core/somaxconn"
+  verify_sysctl_drift
+  assert test "${#drift_warnings[@]}" = 2
+)
+echo 'PASS: read-only --only=verify skips mutating preflight and detects live sysctl drift'
 
 unset -f have
 have() { command -v "$1" >/dev/null 2>&1; }

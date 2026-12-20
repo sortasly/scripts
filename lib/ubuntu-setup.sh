@@ -21,7 +21,7 @@ set -Eeuo pipefail
 # bare root shells.
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${PATH:+:$PATH}"
 
-SCRIPT_VERSION="4.0.0"
+SCRIPT_VERSION="4.1.0"
 SCRIPT_NAME="Ubuntu Server Setup"
 
 # -----------------------------------------------------------------------------
@@ -128,6 +128,8 @@ RAW_ARGS=""
 RUN_STATE_DIR=""
 FATAL_REPORTED_FILE=""
 SWAPFILE_STAGING=""
+WRITE_STAGING_FILE=""
+SWAP_CREATED=0
 SSH_BACKUP_TRACK=0
 declare -a SSH_ROLLBACK_BACKUPS=()
 declare -a TO_RUN=()
@@ -136,6 +138,9 @@ declare -a DEPRECATION_WARNINGS=()
 
 SSH_USER_HOME=""
 SSH_KEY_SOURCE="none"
+PUBKEY_MODE=""
+PUBKEY_TARGET=""
+declare -a RESOLVED_PUBKEYS=()
 
 declare -a WARNINGS=()
 declare -a AUTO_SKIPPED=()
@@ -348,7 +353,7 @@ open_log() {
     fi
     if [ -d "$LOG_DIR" ] && [ ! -L "$LOG_DIR" ] && [ -w "$LOG_DIR" ]; then
       candidate="${LOG_DIR%/}/${LOG_PREFIX}-${ts}-$$.log"
-      if ! (umask 027; set -o noclobber; : >"$candidate") 2>/dev/null; then
+      if ! (umask 077; set -o noclobber; : >"$candidate") 2>/dev/null; then
         candidate="$(mktemp "${LOG_DIR%/}/${LOG_PREFIX}-${ts}-XXXXXX.log" 2>/dev/null || true)"
       fi
       if [ -n "$candidate" ]; then
@@ -417,7 +422,80 @@ dwidth() {
   s="${s//╮/+}"
   s="${s//╰/+}"
   s="${s//╯/+}"
+  s="${s//⠋/*}"
+  s="${s//⠙/*}"
+  s="${s//⠹/*}"
+  s="${s//⠸/*}"
+  s="${s//⠼/*}"
+  s="${s//⠴/*}"
+  s="${s//⠦/*}"
+  s="${s//⠧/*}"
+  s="${s//⠇/*}"
+  s="${s//⠏/*}"
   printf '%s' "${#s}"
+}
+
+# Remove one trailing Unicode character without splitting multi-byte UTF-8
+# sequences even when LC_CTYPE is C/POSIX. Writes result to REPLY.
+pop_last_glyph() {
+  local s="$1" probe="─" last ord=0
+  if [ -z "$s" ]; then
+    REPLY=""
+    return 0
+  fi
+  if [ "${#probe}" -eq 1 ]; then
+    REPLY="${s%?}"
+    return 0
+  fi
+  while [ -n "$s" ]; do
+    last="${s: -1}"
+    s="${s%?}"
+    LC_ALL=C printf -v ord '%d' "'$last" 2>/dev/null || ord=0
+    if [ "$ord" -lt 128 ] || [ "$ord" -gt 191 ]; then
+      break
+    fi
+  done
+  REPLY="$s"
+}
+
+# Slice leading prefix of $1 fitting within $2 display columns without splitting
+# multi-byte UTF-8 characters. Writes prefix to REPLY.
+slice_cols() {
+  local s="$1" max="$2" probe="─" ord=0
+  if [ "$max" -le 0 ] || [ -z "$s" ]; then
+    REPLY=""
+    return 0
+  fi
+  if [ "$(dwidth "$s")" -le "$max" ]; then
+    REPLY="$s"
+    return 0
+  fi
+  if [ "${#probe}" -eq 1 ]; then
+    local out="${s:0:$max}"
+    while [ "$(dwidth "$out")" -gt "$max" ] && [ -n "$out" ]; do
+      out="${out%?}"
+    done
+    REPLY="$out"
+    return 0
+  fi
+  # Under byte-oriented locales, cap at max*4 bytes, clean any trailing partial
+  # UTF-8 lead/continuation sequence, then trim whole glyphs to column budget.
+  local byte_cap=$((max * 4))
+  local out="$s"
+  if [ "${#s}" -gt "$byte_cap" ]; then
+    out="${s:0:$byte_cap}"
+    local next_byte="${s:$byte_cap:1}"
+    LC_ALL=C printf -v ord '%d' "'$next_byte" 2>/dev/null || ord=0
+    if [ "$ord" -ge 128 ] && [ "$ord" -le 191 ]; then
+      pop_last_glyph "$out"
+      out="$REPLY"
+    fi
+  fi
+  while [ "$(dwidth "$out")" -gt "$max" ] && [ -n "$out" ]; do
+    pop_last_glyph "$out"
+    out="$REPLY"
+  done
+  REPLY="$out"
 }
 
 repeat_str() {
@@ -429,7 +507,7 @@ repeat_str() {
 }
 
 truncate_text() {
-  local text="$1" max="$2" ell="..." ell_w=3
+  local text="$1" max="$2" ell="..." ell_w=3 REPLY=""
   if [ "$USE_UNICODE" -eq 1 ]; then
     ell="…"
     ell_w=1
@@ -439,15 +517,13 @@ truncate_text() {
     return 0
   fi
   if [ "$max" -le "$ell_w" ]; then
-    printf '%s' "${text:0:$max}"
+    slice_cols "$text" "$max"
+    printf '%s' "$REPLY"
     return 0
   fi
   local limit=$((max - ell_w))
-  local out="${text:0:$limit}"
-  while [ "$(dwidth "$out")" -gt "$limit" ] && [ -n "$out" ]; do
-    out="${out%?}"
-  done
-  printf '%s%s' "$out" "$ell"
+  slice_cols "$text" "$limit"
+  printf '%s%s' "$REPLY" "$ell"
 }
 
 pluralize() {
@@ -465,14 +541,17 @@ wrap_text() {
   set -f
   local width="$1"; shift
   [ "$width" -ge 12 ] || width=12
-  local line="" word
+  local line="" word chunk REPLY=""
   # shellcheck disable=SC2048,SC2086
   for word in $*; do
     if [ "$(dwidth "$word")" -gt "$width" ]; then
       [ -z "$line" ] || { printf '%s\n' "$line"; line=""; }
       while [ "$(dwidth "$word")" -gt "$width" ]; do
-        printf '%s\n' "${word:0:$width}"
-        word="${word:$width}"
+        slice_cols "$word" "$width"
+        chunk="$REPLY"
+        [ -n "$chunk" ] || chunk="${word:0:1}"
+        printf '%s\n' "$chunk"
+        word="${word#"$chunk"}"
       done
     fi
     if [ -z "$line" ]; then
@@ -842,12 +921,47 @@ render_step_outcome() {
   prefix="$(printf '[%02d/%02d]' "$idx" "$total")"
 
   if [ "$USE_UNICODE" -eq 1 ]; then
-    local title_w extra_w left_w timing_w pad
+    local base_w=$(( 4 + ${#prefix} + 2 + 1 + 1 + 4 + 2 ))
+    local title_w extra_w left_w timing_w=0 pad
     title_w="$(dwidth "$title")"
     extra_w="$(dwidth "$extra_plain")"
-    left_w=$(( 4 + ${#prefix} + 2 + 1 + 1 + 4 + 2 + title_w + extra_w ))
+    left_w=$(( base_w + title_w + extra_w ))
+    [ -n "$timing_str" ] && timing_w="$(dwidth "$timing_str")"
+
+    if [ "$TTY" -eq 1 ] && [ -n "$extra_plain" ] \
+        && [ $(( left_w + (timing_w > 0 ? timing_w + 2 : 0) )) -gt "$TERM_COLS" ]; then
+      local title_left=$(( base_w + title_w ))
+      if [ -n "$timing_str" ]; then
+        pad=$(( TERM_COLS - title_left - timing_w ))
+        if [ "$pad" -ge 2 ]; then
+          printf '    %b%s%b  %b%s %-4s%b  %s%*s%b%s%b\n' \
+            "$C_MUTED" "$prefix" "$NC" \
+            "$col" "$glyph" "$status" "$NC" \
+            "$title" "$pad" "" "$C_MUTED" "$timing_str" "$NC" >&3
+        else
+          printf '    %b%s%b  %b%s %-4s%b  %s  %b(%s)%b\n' \
+            "$C_MUTED" "$prefix" "$NC" \
+            "$col" "$glyph" "$status" "$NC" \
+            "$title" "$C_MUTED" "$timing_str" "$NC" >&3
+        fi
+      else
+        printf '    %b%s%b  %b%s %-4s%b  %s\n' \
+          "$C_MUTED" "$prefix" "$NC" \
+          "$col" "$glyph" "$status" "$NC" \
+          "$title" >&3
+      fi
+      local note_text="$extra_plain" note_avail=$(( TERM_COLS - base_w )) note_line
+      note_text="${note_text# — }"
+      note_text="${note_text# - }"
+      note_text="${note_text# }"
+      [ "$note_avail" -ge 16 ] || note_avail=16
+      while IFS= read -r note_line; do
+        printf '%*s%b%s%b\n' "$base_w" "" "$extra_col" "$note_line" "$NC" >&3
+      done < <(wrap_text "$note_avail" "$note_text")
+      return 0
+    fi
+
     if [ -n "$timing_str" ]; then
-      timing_w="$(dwidth "$timing_str")"
       pad=$(( TERM_COLS - left_w - timing_w ))
       if [ "$pad" -ge 2 ]; then
         printf '    %b%s%b  %b%s %-4s%b  %s%b%s%b%*s%b%s%b\n' \
@@ -1026,14 +1140,21 @@ on_error() {
 }
 trap 'on_error $? $LINENO "$BASH_COMMAND" "${BASH_SOURCE[0]:-ubuntu-setup.sh}"' ERR
 
-on_interrupt() {
-  local sig="$1" rc="$2"
-  trap - INT TERM ERR
+stop_spin_child() {
   if [ -n "${SPIN_CHILD_PID:-}" ]; then
+    if command -v pkill >/dev/null 2>&1; then
+      pkill -TERM -P "$SPIN_CHILD_PID" 2>/dev/null || true
+    fi
     kill "$SPIN_CHILD_PID" 2>/dev/null || true
     wait "$SPIN_CHILD_PID" 2>/dev/null || true
     SPIN_CHILD_PID=""
   fi
+}
+
+on_interrupt() {
+  local sig="$1" rc="$2"
+  trap - INT TERM ERR
+  stop_spin_child
   show_cursor
   clear_progress
   log "INTERRUPTED: signal=${sig} step=${CURRENT_STEP}"
@@ -1046,7 +1167,9 @@ on_interrupt() {
 
 cleanup() {
   if [ "${BASHPID:-$$}" = "$$" ]; then
+    stop_spin_child
     show_cursor
+    [ -n "${WRITE_STAGING_FILE:-}" ] && rm -f -- "$WRITE_STAGING_FILE" 2>/dev/null || true
     [ -n "${SWAPFILE_STAGING:-}" ] && rm -f -- "$SWAPFILE_STAGING" 2>/dev/null || true
     [ -n "$RUN_STATE_DIR" ] && rm -rf -- "$RUN_STATE_DIR" 2>/dev/null || true
   fi
@@ -1289,28 +1412,39 @@ backup_file() {
 }
 
 # Write a file atomically only when its content or mode would change.
+# Stages into a hidden dotfile beside the destination so .d directory scanners
+# (apt.conf.d, sudoers.d, sshd_config.d, sysctl.d, systemd) never parse staging
+# files if a run is interrupted mid-write.
 write_file() {
-  local path="$1" mode="$2" content="$3"
+  local path="$1" mode="$2" content="$3" cur_mode=""
   [ ! -L "$path" ] || die "Refusing to replace symlinked configuration: $path"
-  if [ -f "$path" ] && [ -r "$path" ] \
-      && printf '%s\n' "$content" | cmp -s - "$path" 2>/dev/null \
-      && [ "$(stat -c %a "$path" 2>/dev/null || true)" = "${mode#0}" ]; then
-    log "unchanged: $path"
-    return 1
+  if [ -f "$path" ] && [ -r "$path" ]; then
+    cur_mode="$(stat -c %a "$path" 2>/dev/null || true)"
+    if printf '%s\n' "$content" | cmp -s - "$path" 2>/dev/null \
+        && [[ "$cur_mode" =~ ^[0-7]+$ ]] && [[ "$mode" =~ ^[0-7]+$ ]] \
+        && [ "$((8#$cur_mode))" -eq "$((8#$mode))" ]; then
+      log "unchanged: $path"
+      return 1
+    fi
   fi
   if [ "$OPT_DRY_RUN" -eq 1 ]; then
     log "would write: $path"
     return 0
   fi
   log "writing: $path"
-  local tmp
-  mkdir -p "$(dirname "$path")" || die "Could not create directory for $path"
-  tmp="$(mktemp "${path}.tmp.XXXXXX")" || die "Could not stage $path"
+  local dir base tmp
+  dir="$(dirname "$path")"
+  base="$(basename "$path")"
+  mkdir -p "$dir" || die "Could not create directory for $path"
+  tmp="$(mktemp "${dir}/.${base}.tmp.XXXXXX")" || die "Could not stage $path"
+  WRITE_STAGING_FILE="$tmp"
   if ! printf '%s\n' "$content" >"$tmp" || ! chmod "$mode" "$tmp" \
       || ! mv -f -- "$tmp" "$path"; then
     rm -f -- "$tmp"
+    WRITE_STAGING_FILE=""
     die "Could not write $path"
   fi
+  WRITE_STAGING_FILE=""
   return 0
 }
 
@@ -1328,19 +1462,107 @@ ssh_authorized_keys_path() {
 }
 
 SSH_PUBKEY_RE='^[[:space:]]*((([^[:space:]"]|"([^"\\]|\\.)*")+)[[:space:]]+)?((ssh-(rsa|ed25519|dss)|ecdsa-sha2-|sk-)[A-Za-z0-9@.-]*[[:space:]]+[A-Za-z0-9+/=]+([[:space:]].*)?)$'
+SSH_CLOUDINIT_STUB_RE='command="[^"]*Please login as the (user|admin) '
 
 ssh_count_keys() {
   local f n
   f="$(ssh_authorized_keys_path)"
   [ -f "$f" ] && [ -r "$f" ] || { echo 0; return 0; }
   n="$(grep -Ev '^[[:space:]]*(#|$)' "$f" 2>/dev/null \
+    | grep -Ev "$SSH_CLOUDINIT_STUB_RE" \
     | grep -cE "$SSH_PUBKEY_RE" || true)"
   echo "${n:-0}"
 }
 
-# -----------------------------------------------------------------------------
-# Usage and CLI parsing
-# -----------------------------------------------------------------------------
+ssh_count_cloudinit_stubs() {
+  local f n
+  f="$(ssh_authorized_keys_path)"
+  [ -f "$f" ] && [ -r "$f" ] || { echo 0; return 0; }
+  n="$(grep -Ev '^[[:space:]]*(#|$)' "$f" 2>/dev/null \
+    | grep -cE "$SSH_CLOUDINIT_STUB_RE" || true)"
+  echo "${n:-0}"
+}
+
+parse_pubkey_lines() {
+  local source_label="$1" line
+  RESOLVED_PUBKEYS=()
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+    if [[ "$line" =~ $SSH_CLOUDINIT_STUB_RE ]]; then
+      die "Refusing forced-exit stub key in $source_label."
+    fi
+    if ! [[ "$line" =~ $SSH_PUBKEY_RE ]]; then
+      die "Invalid OpenSSH public key entry in $source_label."
+    fi
+    RESOLVED_PUBKEYS+=("$line")
+  done
+  [ "${#RESOLVED_PUBKEYS[@]}" -gt 0 ] || die "No OpenSSH public keys found in $source_label."
+}
+
+validate_pubkey_arg() {
+  PUBKEY_MODE=""
+  PUBKEY_TARGET=""
+  RESOLVED_PUBKEYS=()
+  [ -n "$OPT_PUBKEY" ] || return 0
+
+  if [[ "$OPT_PUBKEY" = *$'\n'* || "$OPT_PUBKEY" = *$'\r'* ]] \
+      || [[ "$OPT_PUBKEY" =~ ^[[:space:]]*# ]]; then
+    die "--pubkey does not look like an OpenSSH public key"
+  fi
+
+  case "$OPT_PUBKEY" in
+    http://*)
+      die "--pubkey URLs must use https:// (refusing unencrypted http://)."
+      ;;
+    https://*)
+      if ! [[ "$OPT_PUBKEY" =~ ^https://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?(/[^[:space:]\"\'<>]*)?$ ]]; then
+        die "Invalid --pubkey HTTPS URL: $OPT_PUBKEY"
+      fi
+      PUBKEY_MODE="url"
+      PUBKEY_TARGET="$OPT_PUBKEY"
+      ;;
+    github:*)
+      local gh_user="${OPT_PUBKEY#github:}"
+      if [ -z "$gh_user" ] || [[ "$gh_user" == *--* ]] \
+          || ! [[ "$gh_user" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?$ ]]; then
+        die "Invalid GitHub username in --pubkey (expected github:USERNAME)."
+      fi
+      PUBKEY_MODE="url"
+      PUBKEY_TARGET="https://github.com/${gh_user}.keys"
+      ;;
+    @*|/*|./*|../*)
+      local key_file="$OPT_PUBKEY" sz=""
+      [[ "$key_file" == @* ]] && key_file="${key_file#@}"
+      if [ -z "$key_file" ] || [ ! -f "$key_file" ] || [ ! -r "$key_file" ]; then
+        die "--pubkey file does not exist or is not readable: ${key_file:-$OPT_PUBKEY}"
+      fi
+      sz="$(wc -c <"$key_file" 2>/dev/null | tr -d '[:space:]' || echo 0)"
+      if ! [[ "$sz" =~ ^[0-9]+$ ]] || [ "$sz" -gt 65536 ]; then
+        die "--pubkey file exceeds 64 KiB limit: $key_file"
+      fi
+      PUBKEY_MODE="file"
+      PUBKEY_TARGET="$key_file"
+      parse_pubkey_lines "$key_file" <"$key_file"
+      ;;
+    *)
+      if ! [[ "$OPT_PUBKEY" =~ $SSH_PUBKEY_RE ]]; then
+        die "--pubkey does not look like an OpenSSH public key (or @file, github:USER, https://URL)"
+      fi
+      PUBKEY_MODE="inline"
+      PUBKEY_TARGET="inline"
+      RESOLVED_PUBKEYS=("$OPT_PUBKEY")
+      ;;
+  esac
+}
+
+fetch_remote_pubkeys() {
+  local url="$1" payload=""
+  have curl || die "curl is required to fetch --pubkey from $url."
+  payload="$(curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 20 --max-filesize 65536 "$url" 2>/dev/null)" \
+    || die "Could not fetch SSH public key(s) from $url."
+  parse_pubkey_lines "$url" <<<"$payload"
+}
 usage_opt() {
   local flag="$1" desc="$2"
   printf '  %b%-35s%b %s\n' "$C_INFO" "$flag" "$NC" "$desc" >&3
@@ -1357,12 +1579,13 @@ usage() {
   ui ""
   ui "${C_ACCENT}${BOLD}Selection & mode${NC}"
   usage_opt "--skip=a,b" "Skip components (see --list)."
+  usage_opt "--only=a,b" "Run only named components (--only=verify audits)."
   usage_opt "--list" "List skippable components and exit."
   usage_opt "--dry-run" "Preview without applying changes."
   ui ""
   ui "${C_ACCENT}${BOLD}Access & SSH${NC}"
   usage_opt "--username=NAME" "Login account (default: root)."
-  usage_opt "--pubkey=KEY" "Append an SSH public key."
+  usage_opt "--pubkey=KEY" "Add SSH key (inline, @file, github:USER, https://...)."
   usage_opt "--ssh-key-only" "Require SSH keys; disable SSH passwords."
   usage_opt "--ssh-port=N" "Change SSH port (default: preserve existing)."
   usage_opt "--local" "Allow LAN SSH passwords on physical desktops/laptops."
@@ -1371,7 +1594,16 @@ usage() {
   usage_opt "--lockdown-interface=IFACE[,IFACE]" "Block public ingress before container NAT."
   usage_opt "--ssh-allow=CIDR[,CIDR]|none" "IPv4 SSH sources for lockdown mode."
   ui ""
-  ui "${C_ACCENT}${BOLD}General${NC}"
+  ui "${C_ACCENT}${BOLD}Host & maintenance${NC}"
+  usage_opt "--hostname=NAME" "Set system hostname and /etc/hosts entry."
+  usage_opt "--timezone=TZ|keep" "Set timezone (default: UTC; 'keep' preserves)."
+  usage_opt "--auto-reboot=HH:MM" "Schedule unattended security reboot time."
+  usage_opt "--remove-snapd" "Purge snapd and pin against reinstallation."
+  usage_opt "--reset-firewall" "Reset UFW rules before applying firewall baseline."
+  ui ""
+  ui "${C_ACCENT}${BOLD}Output & info${NC}"
+  usage_opt "--verbose" "Print nested per-step details on the console."
+  usage_opt "--no-color" "Disable ANSI color output."
   usage_opt "--help" "Show this help."
   usage_opt "--version" "Show version."
   ui ""
@@ -1426,61 +1658,90 @@ is_removed_component() {
 }
 
 parse_args() {
-  local arg value
+  local arg opt value has_eq
   RAW_ARGS="$*"
   while [ $# -gt 0 ]; do
     arg="$1"
-    value="${arg#*=}"
-    if [[ "$arg" == --*=* ]] && [ -z "$value" ]; then
-      init_fds
-      setup_colors
-      die "Option requires a value: ${arg%%=*}"
+    has_eq=0
+    if [[ "$arg" == --*=* ]]; then
+      has_eq=1
+      opt="${arg%%=*}"
+      value="${arg#*=}"
+      if [ -z "$value" ]; then
+        init_fds
+        setup_colors
+        die "Option requires a value: $opt"
+      fi
+    else
+      opt="$arg"
+      value=""
     fi
+
     case "$arg" in
       --help|-h)             usage ;;
       --list)                list_components ;;
-      --version)             echo "$SCRIPT_NAME v$SCRIPT_VERSION"; exit 0 ;;
-      --username=*)          OPT_USERNAME="$value" ;;
-      --ssh-port=*)          OPT_SSH_PORT="$value"; OPT_SSH_PORT_SET=1 ;;
-      --pubkey=*)            OPT_PUBKEY="$value" ;;
-      --ssh-key-only)        OPT_SSH_KEY_ONLY=1 ;;
-      --hostname=*)          OPT_HOSTNAME="$value" ;;
-      --timezone=*)          OPT_TIMEZONE="$value"; OPT_TIMEZONE_SET=1 ;;
-      --local)               OPT_LOCAL=1 ;;
-      --ui=local)
-        OPT_LOCAL=1
-        add_deprecation_warning "Option '--ui=local' is deprecated; use '--local' for LAN SSH access."
-        ;;
-      --ui=*)
-        add_deprecation_warning "Option '${arg}' was removed with software installation; ignoring."
-        ;;
-      --ui-allow=*)
-        add_deprecation_warning "Option '--ui-allow' was removed with software installation; ignoring."
-        ;;
+      --version|-V)          echo "$SCRIPT_NAME v$SCRIPT_VERSION"; exit 0 ;;
+      --ssh-key-only)        OPT_SSH_KEY_ONLY=1; shift; continue ;;
+      --local)               OPT_LOCAL=1; shift; continue ;;
       --ui-public)
         add_deprecation_warning "Option '--ui-public' was removed with software installation; ignoring."
+        shift; continue
         ;;
       --reinstall-dokploy)
         add_deprecation_warning "Option '--reinstall-dokploy' was removed with software installation; ignoring."
+        shift; continue
         ;;
-      --base=*)
-        add_deprecation_warning "Option '--base' is ignored; ubuntu-setup.sh is self-contained."
+      --reset-firewall)      OPT_RESET_FIREWALL=1; shift; continue ;;
+      --remove-snapd)        OPT_REMOVE_SNAPD=1; shift; continue ;;
+      --dry-run|-n)          OPT_DRY_RUN=1; shift; continue ;;
+      --verbose|-v)          OPT_VERBOSE=1; shift; continue ;;
+      --no-color)            OPT_NO_COLOR=1; shift; continue ;;
+    esac
+
+    case "$opt" in
+      --username|--ssh-port|--pubkey|--hostname|--timezone|--ui|--ui-allow|--base|--lockdown-interface|--ssh-allow|--auto-reboot|--skip|--exclude|--only)
+        if [ "$has_eq" -eq 0 ]; then
+          if [ $# -lt 2 ] || [ -z "${2:-}" ] || [[ "${2:-}" == --* ]]; then
+            init_fds
+            setup_colors
+            die "Option requires a value: $opt"
+          fi
+          value="$2"
+          shift
+        fi
         ;;
-      --lockdown-interface=*) OPT_LOCKDOWN_INTERFACES="$value" ;;
-      --ssh-allow=*)         OPT_SSH_ALLOW="$value" ;;
-      --auto-reboot=*)       OPT_AUTO_REBOOT="$value" ;;
-      --skip=*|--exclude=*)  OPT_EXCLUDE="${OPT_EXCLUDE:+$OPT_EXCLUDE,}$value" ;;
-      --only=*)              OPT_ONLY="${OPT_ONLY:+$OPT_ONLY,}$value" ;;
-      --reset-firewall)      OPT_RESET_FIREWALL=1 ;;
-      --remove-snapd)        OPT_REMOVE_SNAPD=1 ;;
-      --dry-run)             OPT_DRY_RUN=1 ;;
-      --verbose)             OPT_VERBOSE=1 ;;
-      --no-color)            OPT_NO_COLOR=1 ;;
       *)
         init_fds
         setup_colors
         die "Unknown option: $arg (run with --help)"
         ;;
+    esac
+
+    case "$opt" in
+      --username)            OPT_USERNAME="$value" ;;
+      --ssh-port)            OPT_SSH_PORT="$value"; OPT_SSH_PORT_SET=1 ;;
+      --pubkey)              OPT_PUBKEY="$value" ;;
+      --hostname)            OPT_HOSTNAME="$value" ;;
+      --timezone)            OPT_TIMEZONE="$value"; OPT_TIMEZONE_SET=1 ;;
+      --ui)
+        if [ "$value" = "local" ]; then
+          OPT_LOCAL=1
+          add_deprecation_warning "Option '--ui=local' is deprecated; use '--local' for LAN SSH access."
+        else
+          add_deprecation_warning "Option '--ui=${value}' was removed with software installation; ignoring."
+        fi
+        ;;
+      --ui-allow)
+        add_deprecation_warning "Option '--ui-allow' was removed with software installation; ignoring."
+        ;;
+      --base)
+        add_deprecation_warning "Option '--base' is ignored; ubuntu-setup.sh is self-contained."
+        ;;
+      --lockdown-interface)  OPT_LOCKDOWN_INTERFACES="$value" ;;
+      --ssh-allow)           OPT_SSH_ALLOW="$value" ;;
+      --auto-reboot)         OPT_AUTO_REBOOT="$value" ;;
+      --skip|--exclude)      OPT_EXCLUDE="${OPT_EXCLUDE:+$OPT_EXCLUDE,}$value" ;;
+      --only)                OPT_ONLY="${OPT_ONLY:+$OPT_ONLY,}$value" ;;
     esac
     shift
   done
@@ -1499,15 +1760,11 @@ validate_args() {
     die "--hostname must be a valid hostname"
   fi
 
-  if ! [[ "$OPT_USERNAME" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
-    die "--username must be a valid Linux user name (got: $OPT_USERNAME)"
+  if [ "${#OPT_USERNAME}" -gt 32 ] || ! [[ "$OPT_USERNAME" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
+    die "--username must be a valid Linux user name up to 32 characters (got: $OPT_USERNAME)"
   fi
 
-  if [ -n "$OPT_PUBKEY" ] && { [[ "$OPT_PUBKEY" = *$'\n'* || "$OPT_PUBKEY" = *$'\r'* ]] \
-      || [[ "$OPT_PUBKEY" =~ ^[[:space:]]*# ]] \
-      || ! [[ "$OPT_PUBKEY" =~ $SSH_PUBKEY_RE ]]; }; then
-    die "--pubkey does not look like an OpenSSH public key"
-  fi
+  validate_pubkey_arg
 
   if [ -n "$OPT_EXCLUDE" ] && [ -n "$OPT_ONLY" ]; then
     die "--skip/--exclude and --only cannot be combined"
@@ -1560,7 +1817,8 @@ validate_args() {
 
   if [ "$OPT_TIMEZONE_SET" -eq 1 ] && [ "$OPT_TIMEZONE" != "keep" ]; then
     if [[ "$OPT_TIMEZONE" == /* || "$OPT_TIMEZONE" == *..* ]] \
-       || [ ! -f "/usr/share/zoneinfo/$OPT_TIMEZONE" ]; then
+       || [ ! -f "/usr/share/zoneinfo/$OPT_TIMEZONE" ] \
+       || [ "$(head -c 4 "/usr/share/zoneinfo/$OPT_TIMEZONE" 2>/dev/null || true)" != "TZif" ]; then
       die "Unknown timezone: $OPT_TIMEZONE (or 'keep' to leave it alone)"
     fi
   fi
@@ -1623,6 +1881,10 @@ is_enabled() {
   return 0
 }
 
+is_verify_only() {
+  [ "${#TO_RUN[@]}" -eq 1 ] && [ "${TO_RUN[0]}" = "verify" ]
+}
+
 plan_components() {
   local entry name
   TO_RUN=()
@@ -1671,6 +1933,14 @@ detect_os() {
       ;;
   esac
 
+  if [ -z "$OS_CODENAME" ] && have lsb_release; then
+    OS_CODENAME="$(lsb_release -cs 2>/dev/null || true)"
+    case "$OS_CODENAME" in n/a|unknown) OS_CODENAME="" ;; esac
+  fi
+  if [ -z "$OS_CODENAME" ] && [ -r /etc/debian_version ]; then
+    OS_CODENAME="$(awk -F/ '/^[a-zA-Z][a-zA-Z0-9_-]*(\/|$)/ {print tolower($1); exit}' /etc/debian_version 2>/dev/null || true)"
+  fi
+
   [ -n "$OS_CODENAME" ] || die "Could not determine the distribution codename (VERSION_CODENAME)."
 }
 
@@ -1694,14 +1964,21 @@ wait_for_system_ready() {
 }
 
 apt_lock_held() {
-  if have fuser; then
-    fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock >/dev/null 2>&1
-    return $?
+  local -a locks=()
+  local lf
+  for lf in /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock; do
+    [ -e "$lf" ] && locks+=("$lf")
+  done
+  if have fuser && [ "${#locks[@]}" -gt 0 ]; then
+    fuser "${locks[@]}" >/dev/null 2>&1 && return 0
   fi
-  pgrep -x apt-get >/dev/null 2>&1 && return 0
-  pgrep -x dpkg >/dev/null 2>&1 && return 0
-  pgrep -x apt >/dev/null 2>&1 && return 0
-  pgrep -a -f 'unattended-upgrade' 2>/dev/null | grep -qv -- '-shutdown' && return 0
+  if have pgrep; then
+    pgrep -x apt-get >/dev/null 2>&1 && return 0
+    pgrep -x dpkg >/dev/null 2>&1 && return 0
+    pgrep -x apt >/dev/null 2>&1 && return 0
+    pgrep -a -f 'unattended-upgrade' 2>/dev/null \
+      | grep -Eq '(^|[[:space:]]|/)unattended-upgrade([[:space:]]|$)' && return 0
+  fi
   return 1
 }
 
@@ -1762,7 +2039,7 @@ ssh_socket_managed() {
 discover_ssh_ports() {
   local configured="" socket_ports="" current_port="" active_ports="" ignored
   if have sshd; then
-    [ "$OPT_DRY_RUN" -eq 0 ] && mkdir -p /run/sshd 2>/dev/null || true
+    [ "$OPT_DRY_RUN" -eq 0 ] && ! is_verify_only && mkdir -p /run/sshd 2>/dev/null || true
     configured="$(sshd -T 2>/dev/null | awk '
       $1 == "port" && $2 ~ /^[0-9]+$/ { ports[$2] = 1 }
       $1 == "listenaddress" {
@@ -1823,6 +2100,52 @@ discover_ssh_ports() {
   fi
 }
 
+check_mirror_dns() {
+  [ "$OPT_DRY_RUN" -eq 0 ] || return 0
+  have getent || return 0
+  local -a hosts=()
+  local h
+  while IFS= read -r h; do
+    [ -n "$h" ] && hosts+=("$h")
+  done < <(awk '
+    /^[ \t]*#/ { next }
+    {
+      for (i = 1; i <= NF; i++) {
+        if ($i ~ /^https?:\/\/[^\/: \t]+/) {
+          u = $i
+          sub(/^https?:\/\//, "", u)
+          sub(/[\/:].*$/, "", u)
+          if (u != "" && !seen[u]++) print u
+        }
+      }
+    }
+  ' /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true)
+
+  if [ "${#hosts[@]}" -eq 0 ]; then
+    if [ "$OS_BASE_ID" = "ubuntu" ]; then
+      hosts=(archive.ubuntu.com ports.ubuntu.com security.ubuntu.com)
+    else
+      hosts=(deb.debian.org security.debian.org)
+    fi
+  fi
+
+  for h in "${hosts[@]}"; do
+    if getent hosts "$h" >/dev/null 2>&1; then
+      return 0
+    fi
+  done
+  warn "DNS lookups for APT mirrors (${hosts[*]}) failed. Network problems are likely."
+}
+
+verify_clock_readonly() {
+  in_container && return 0
+  [ "$OPT_DRY_RUN" -eq 0 ] || return 0
+  have timedatectl || return 0
+  if [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null || echo yes)" = "no" ]; then
+    warn "System clock is not NTP-synchronised (check 'timedatectl status')."
+  fi
+}
+
 preflight() {
   CURRENT_STEP="preflight"
 
@@ -1847,9 +2170,13 @@ preflight() {
     detail "Container detected ($(systemd-detect-virt --container 2>/dev/null || echo unknown)); host-owned settings will be skipped"
   fi
 
-  if ! run_sh "getent hosts deb.debian.org >/dev/null 2>&1 || getent hosts archive.ubuntu.com >/dev/null 2>&1"; then
-    warn "DNS lookups for the distribution mirrors failed. Network problems are likely."
+  if is_verify_only; then
+    verify_clock_readonly
+    clear_progress
+    return 0
   fi
+
+  check_mirror_dns
 
   wait_for_system_ready
   ensure_clock
@@ -1916,6 +2243,10 @@ banner() {
   host_str="$(host_name)"
   if [ "$OPT_DRY_RUN" -eq 1 ]; then
     mode="DRY-RUN"
+    mode_col="$C_INFO"
+    mode_badge="$C_BADGE_INFO"
+  elif is_verify_only; then
+    mode="AUDIT"
     mode_col="$C_INFO"
     mode_badge="$C_BADGE_INFO"
   fi
@@ -1997,12 +2328,14 @@ banner() {
       "$C_RULE" "$NC" >&3
     printf '  %b╰%s╯%b\n' "$C_RULE" "$rule_top" "$NC" >&3
 
+    local ssh_ports_str="${SSH_LISTEN_PORTS:-$OPT_SSH_PORT}"
+    ssh_ports_str="${ssh_ports_str//$'\n'/, }"
     log "[info] Host: ${host_str} | ${OS_PRETTY} | ${platform_str}"
     ui_section "Overview" "$C_ACCENT"
     kv "Instance" "$platform_str"
     kv "Hardware" "kernel $(uname -r) · ${ARCH} · ${mem_total} RAM · ${cpus} CPUs"
     kv "Storage" "$disk_free"
-    plan_str="${#TO_RUN[@]} of ${#COMPONENTS[@]} components · account ${OPT_USERNAME} · SSH ${OPT_SSH_PORT} · tz ${OPT_TIMEZONE}"
+    plan_str="${#TO_RUN[@]} of ${#COMPONENTS[@]} components · account ${OPT_USERNAME} · SSH ${ssh_ports_str} · tz ${OPT_TIMEZONE}"
     [ -n "$OPT_HOSTNAME" ] && plan_str="${plan_str} · host ${OPT_HOSTNAME}"
     kv "Plan" "$plan_str"
     if [ -n "$mod_list" ]; then
@@ -2013,10 +2346,12 @@ banner() {
     fi
     kv_raw "Log" "${LOG_FILE:-$LOG_HINT}" "$C_MUTED"
   else
+    local ssh_ports_str="${SSH_LISTEN_PORTS:-$OPT_SSH_PORT}"
+    ssh_ports_str="${ssh_ports_str//$'\n'/, }"
     ui "${BOLD}${SCRIPT_NAME} v${SCRIPT_VERSION}${NC} ${mode_col}[${mode}]${NC}"
     kv "Host" "${host_str} | ${OS_PRETTY} | ${platform_str}"
     kv "System" "kernel $(uname -r) | ${ARCH} | ${mem_total} RAM | ${cpus} CPUs | ${disk_free}"
-    plan_str="${#TO_RUN[@]}/${#COMPONENTS[@]} components | account=${OPT_USERNAME} | ssh=${OPT_SSH_PORT} | tz=${OPT_TIMEZONE}"
+    plan_str="${#TO_RUN[@]}/${#COMPONENTS[@]} components | account=${OPT_USERNAME} | ssh=${ssh_ports_str} | tz=${OPT_TIMEZONE}"
     [ -n "$OPT_HOSTNAME" ] && plan_str="${plan_str} | host=${OPT_HOSTNAME}"
     kv "Plan" "$plan_str"
     if [ -n "$mod_list" ]; then
@@ -2067,8 +2402,14 @@ summary() {
   else
     if [ "$USE_UNICODE" -eq 1 ]; then
       kv "Status" "${status_glyph} ${status_label} · ${STEP_DONE_COUNT} done, ${STEP_SKIP_COUNT} skipped, ${warn_str} · $(fmt_secs "$elapsed")" "${col}${BOLD}"
+      if is_verify_only; then
+        kv "Changes" "None (read-only compliance & drift verification)" "$C_INFO"
+      fi
     else
       kv "Status" "${status_label} ($(pluralize "$STEP_TOTAL" step): ${STEP_DONE_COUNT} done, ${STEP_SKIP_COUNT} skipped, ${warn_str}) in $(fmt_secs "$elapsed")" "$col"
+      if is_verify_only; then
+        kv "Changes" "None (read-only verification)" "$C_INFO"
+      fi
     fi
   fi
   for item in ${SKIPPED[@]+"${SKIPPED[@]}"}; do
@@ -2116,26 +2457,43 @@ meta_get() {
 }
 
 detect_public_ip() {
-  local ip="" token=""
+  local ip="" route_ip="" token="" imds_rc=0
 
-  token="$(curl -4fsS --noproxy '*' --connect-timeout 1 --max-time 2 -X PUT \
-    -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' \
-    http://169.254.169.254/latest/api/token 2>/dev/null || true)"
-  if [ -n "$token" ]; then
-    ip="$(meta_get -H "X-aws-ec2-metadata-token: $token" \
-      http://169.254.169.254/latest/meta-data/public-ipv4)"
+  route_ip="$(ip -4 route get 1.1.1.1 2>/dev/null \
+    | awk '{for (i = 1; i < NF; i++) if ($i == "src") { print $(i + 1); exit }}' || true)"
+  if ! is_ipv4 "$route_ip"; then
+    route_ip="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
   fi
 
-  [ -n "$ip" ] || ip="$(meta_get http://169.254.169.254/latest/meta-data/public-ipv4)"
-  [ -n "$ip" ] || ip="$(meta_get -H 'Metadata-Flavor: Google' \
-    http://169.254.169.254/computeMetadata/v1/instance/network-interfaces/0/access-configs/0/external-ip)"
-  [ -n "$ip" ] || ip="$(meta_get -H 'Metadata: true' \
-    'http://169.254.169.254/metadata/instance/network/interface/0/ipv4/ipAddress/0/publicIpAddress?api-version=2021-02-01&format=text')"
+  # When the host's outbound route already uses a public IPv4, return immediately
+  # without probing link-local cloud metadata endpoints.
+  if is_ipv4 "$route_ip" && ! is_private_ip "$route_ip"; then
+    printf '%s' "$route_ip"
+    return 0
+  fi
 
-  [ -n "$ip" ] || ip="$(ip -4 route get 1.1.1.1 2>/dev/null \
-    | awk '{for (i = 1; i < NF; i++) if ($i == "src") { print $(i + 1); exit }}' || true)"
-  [ -n "$ip" ] || ip="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+  # Only probe 169.254.169.254 on non-container NATed hosts, and abort further
+  # probes immediately if the metadata address fails to connect or times out.
+  if ! in_container && have curl; then
+    token="$(curl -4fsS --noproxy '*' --connect-timeout 1 --max-time 2 -X PUT \
+      -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' \
+      http://169.254.169.254/latest/api/token 2>/dev/null)" || imds_rc=$?
+    if [ "$imds_rc" -ne 7 ] && [ "$imds_rc" -ne 28 ]; then
+      if [ -n "$token" ]; then
+        ip="$(meta_get -H "X-aws-ec2-metadata-token: $token" \
+          http://169.254.169.254/latest/meta-data/public-ipv4)"
+      fi
+      [ -n "$ip" ] || ip="$(meta_get http://169.254.169.254/latest/meta-data/public-ipv4)"
+      [ -n "$ip" ] || ip="$(meta_get -H 'Metadata-Flavor: Google' \
+        http://169.254.169.254/computeMetadata/v1/instance/network-interfaces/0/access-configs/0/external-ip)"
+      [ -n "$ip" ] || ip="$(meta_get -H 'Metadata: true' \
+        'http://169.254.169.254/metadata/instance/network/interface/0/ipv4/ipAddress/0/publicIpAddress?api-version=2021-02-01&format=text')"
+      [ -n "$ip" ] || ip="$(meta_get http://169.254.169.254/hetzner/v1/metadata/public-ipv4)"
+      [ -n "$ip" ] || ip="$(meta_get http://169.254.169.254/metadata/v1/interfaces/public/0/ipv4/address)"
+    fi
+  fi
 
+  [ -n "$ip" ] || ip="$route_ip"
   is_ipv4 "$ip" && printf '%s' "$ip"
   return 0
 }
@@ -2171,9 +2529,17 @@ configure_timezone() {
 
 configure_hostname() {
   [ -n "$OPT_HOSTNAME" ] || return 0
+  local hosts_file="${HOSTS_FILE:-/etc/hosts}"
+  local short_host="${OPT_HOSTNAME%%.*}"
+  local hosts_names="$OPT_HOSTNAME"
+  if [ "$short_host" != "$OPT_HOSTNAME" ]; then
+    hosts_names="${OPT_HOSTNAME} ${short_host}"
+  fi
 
   if [ "$OPT_HOSTNAME" = "$(host_name)" ]; then
     detail "Hostname already $OPT_HOSTNAME"
+  elif [ "$OPT_DRY_RUN" -eq 1 ]; then
+    detail "Would set hostname to $OPT_HOSTNAME"
   else
     if ! run hostnamectl set-hostname "$OPT_HOSTNAME"; then
       run hostname "$OPT_HOSTNAME" || true
@@ -2185,23 +2551,35 @@ configure_hostname() {
     fi
   fi
 
-  if ! awk -v host="$OPT_HOSTNAME" '
-    $1 == "127.0.1.1" { for (i = 2; i <= NF; i++) if ($i == host) found = 1 }
-    END { exit(found ? 0 : 1) }
-  ' /etc/hosts 2>/dev/null; then
+  if ! awk -v host="$OPT_HOSTNAME" -v short="$short_host" '
+    /^[ \t]*#/ { next }
+    $1 == "127.0.1.1" {
+      for (i = 2; i <= NF; i++) {
+        if ($i == host) has_host = 1
+        if ($i == short) has_short = 1
+      }
+      lines++
+    }
+    END { exit(lines == 1 && has_host && has_short ? 0 : 1) }
+  ' "$hosts_file" 2>/dev/null; then
     if [ "$OPT_DRY_RUN" -eq 1 ]; then
-      detail "Would add 127.0.1.1 $OPT_HOSTNAME to /etc/hosts"
-    elif [ -w /etc/hosts ]; then
-      local hosts_line
-      if [ -s /etc/hosts ] && [ -n "$(tail -c 1 /etc/hosts 2>/dev/null || true)" ]; then
-        hosts_line=$'\n'"127.0.1.1"$'\t'"$OPT_HOSTNAME"
-      else
-        hosts_line="127.0.1.1"$'\t'"$OPT_HOSTNAME"
-      fi
-      run_sh "printf '%s\n' $(printf '%q' "$hosts_line") >> /etc/hosts" \
-        || warn "Could not update /etc/hosts for $OPT_HOSTNAME."
+      detail "Would set 127.0.1.1 $hosts_names in $hosts_file"
+    elif [ -L "$hosts_file" ]; then
+      warn "Refusing to modify symlinked $hosts_file."
+    elif [ -w "$hosts_file" ]; then
+      local updated_hosts
+      updated_hosts="$(awk -v entry="127.0.1.1\t${hosts_names}" '
+        $1 == "127.0.1.1" {
+          if (!replaced) { print entry; replaced = 1 }
+          next
+        }
+        { print }
+        END { if (!replaced) print entry }
+      ' "$hosts_file" 2>/dev/null)" \
+        && printf '%s\n' "$updated_hosts" >"$hosts_file" \
+        || warn "Could not update $hosts_file for $OPT_HOSTNAME."
     else
-      warn "/etc/hosts is not writable; skipped adding $OPT_HOSTNAME."
+      warn "$hosts_file is not writable; skipped adding $OPT_HOSTNAME."
     fi
   fi
   return 0
@@ -2226,7 +2604,9 @@ fn_update() {
     retry apt-get upgrade "${upgrade_opts[@]}" \
     || die "Package upgrade failed."
 
-  if [ "${pending:-0}" -gt 0 ]; then
+  if [ "$OPT_DRY_RUN" -eq 1 ]; then
+    detail "Would upgrade ${pending:-0} pending package(s)"
+  elif [ "${pending:-0}" -gt 0 ]; then
     ok "System packages upgraded"
   else
     ok "System already up to date"
@@ -2245,10 +2625,17 @@ fn_base() {
 
   apt_ensure_lists || die "apt-get update failed. Check network and mirror configuration."
 
+  local dns_pkg="bind9-dnsutils"
+  if have apt-cache \
+      && ! apt-cache show bind9-dnsutils >/dev/null 2>&1 \
+      && apt-cache show dnsutils >/dev/null 2>&1; then
+    dns_pkg="dnsutils"
+  fi
+
   local pkgs=(
-    ca-certificates curl wget gnupg lsb-release apt-transport-https
+    ca-certificates curl wget gnupg lsb-release
     git unzip tar jq
-    iproute2 net-tools dnsutils psmisc
+    iproute2 net-tools "$dns_pkg" psmisc
     sudo
     htop rsync
   )
@@ -2256,7 +2643,11 @@ fn_base() {
   if is_enabled firewall; then pkgs+=(ufw); fi
 
   apt_install "base packages (${#pkgs[@]})" "${pkgs[@]}" || die "Failed to install base packages."
-  ok "Base packages installed"
+  if [ "$OPT_DRY_RUN" -eq 1 ]; then
+    detail "Would ensure ${#pkgs[@]} base packages are installed"
+  else
+    ok "Base packages installed"
+  fi
 }
 
 # =============================================================================
@@ -2283,7 +2674,7 @@ ssh_create_user() {
 
   run usermod -aG sudo "$OPT_USERNAME" || true
   local sudoers="/etc/sudoers.d/90-${OPT_USERNAME}-init"
-  write_file "$sudoers" 0440 "$OPT_USERNAME ALL=(ALL) NOPASSWD:ALL" || true
+  write_file "$sudoers" 0440 "$OPT_USERNAME ALL=(ALL:ALL) NOPASSWD:ALL" || true
   if [ "$OPT_DRY_RUN" -eq 0 ] && [ -f "$sudoers" ]; then
     if have visudo; then
       if ! call_logged visudo -cf "$sudoers"; then
@@ -2294,7 +2685,11 @@ ssh_create_user() {
       warn "visudo is unavailable, so the sudoers drop-in could not be validated."
     fi
   fi
-  ok "Passwordless sudo configured for '$OPT_USERNAME'"
+  if [ "$OPT_DRY_RUN" -eq 1 ]; then
+    detail "Would configure passwordless sudo for '$OPT_USERNAME'"
+  else
+    ok "Passwordless sudo configured for '$OPT_USERNAME'"
+  fi
 
   ssh_resolve_home
 }
@@ -2311,16 +2706,93 @@ ssh_install_pubkey() {
     return 0
   fi
 
-  install -d -m 700 -o "$OPT_USERNAME" -g "$(id -gn "$OPT_USERNAME")" "$dir"
-  touch "$file"
-  chmod 600 "$file"
-  chown "$OPT_USERNAME:$(id -gn "$OPT_USERNAME")" "$file"
+  local user_group="" is_root=0
+  if [ "$(id -u)" -eq 0 ] && [ "${OSTYPE:-}" != "msys" ] && [ "${OSTYPE:-}" != "cygwin" ]; then
+    is_root=1
+    user_group="$(id -gn "$OPT_USERNAME")"
+  fi
+  mkdir -p "$dir"
+  chmod 700 "$dir"
+  if [ "$is_root" -eq 1 ]; then
+    chown "$OPT_USERNAME:$user_group" "$dir"
+  fi
 
-  if grep -qxF "$pubkey" "$file" 2>/dev/null; then
-    detail "Public key already present in authorized_keys"
+  local key_type="" key_blob="" has_opts=0
+  if [[ "$pubkey" =~ $SSH_PUBKEY_RE ]]; then
+    [ -n "${BASH_REMATCH[1]:-}" ] && has_opts=1
+    read -r key_type key_blob _ <<<"${BASH_REMATCH[5]}"
   else
-    if [ -s "$file" ] && [ -n "$(tail -c 1 "$file")" ]; then printf '\n' >>"$file"; fi
-    printf '%s\n' "$pubkey" >>"$file"
+    read -r key_type key_blob _ <<<"$pubkey"
+  fi
+
+  local tmp stub_disabled=0 already_present=0
+  tmp="$(mktemp "${dir}/.authorized_keys.tmp.XXXXXX")" || die "Could not stage $file"
+  WRITE_STAGING_FILE="$tmp"
+  chmod 600 "$tmp" || { rm -f -- "$tmp"; WRITE_STAGING_FILE=""; die "Could not secure $file"; }
+  if [ "$is_root" -eq 1 ]; then
+    chown "$OPT_USERNAME:$user_group" "$tmp" || { rm -f -- "$tmp"; WRITE_STAGING_FILE=""; die "Could not set owner on $file"; }
+  fi
+
+  if [ -f "$file" ]; then
+    if [ -s "$file" ]; then
+      # Neutralise cloud-init forced-exit root lockout stubs that match the
+      # exact key being explicitly authorised, so sshd does not stop on the
+      # earlier forced-command entry.
+      if [ -n "$key_type" ] && [ -n "$key_blob" ] \
+          && grep -Eq "$SSH_CLOUDINIT_STUB_RE" "$file" 2>/dev/null; then
+        local line
+        while IFS= read -r line || [ -n "$line" ]; do
+          if [[ "$line" != \#* ]] && [[ "$line" =~ $SSH_CLOUDINIT_STUB_RE ]] \
+              && [[ "$line" == *"$key_type $key_blob"* ]]; then
+            printf '# disabled cloud-init login block by ubuntu-setup.sh: %s\n' "$line" >>"$tmp"
+            stub_disabled=1
+          else
+            printf '%s\n' "$line" >>"$tmp"
+          fi
+        done <"$file"
+      else
+        cat "$file" >"$tmp"
+      fi
+    fi
+
+    if grep -qxF "$pubkey" "$tmp" 2>/dev/null; then
+      already_present=1
+    elif [ "$has_opts" -eq 0 ] && [ -n "$key_type" ] && [ -n "$key_blob" ] \
+        && awk -v kt="$key_type" -v kb="$key_blob" '
+          /^[ \t]*(#|$)/ { next }
+          $1 == kt && $2 == kb { found = 1; exit }
+          END { exit(found ? 0 : 1) }
+        ' "$tmp" 2>/dev/null; then
+      already_present=1
+    fi
+  fi
+
+  if [ "$already_present" -eq 1 ] && [ "$stub_disabled" -eq 0 ] && [ -f "$file" ]; then
+    rm -f -- "$tmp"
+    WRITE_STAGING_FILE=""
+    chmod 600 "$file"
+    if [ "$is_root" -eq 1 ]; then
+      chown "$OPT_USERNAME:$user_group" "$file"
+    fi
+    detail "Public key already present in authorized_keys"
+    return 0
+  fi
+
+  if [ "$already_present" -eq 0 ]; then
+    if [ -s "$tmp" ] && [ -n "$(tail -c 1 "$tmp")" ]; then
+      printf '\n' >>"$tmp"
+    fi
+    printf '%s\n' "$pubkey" >>"$tmp"
+  fi
+
+  if ! mv -f -- "$tmp" "$file"; then
+    rm -f -- "$tmp"
+    WRITE_STAGING_FILE=""
+    die "Could not update $file"
+  fi
+  WRITE_STAGING_FILE=""
+  if [ "$stub_disabled" -eq 1 ]; then
+    detail "Disabled matching cloud-init forced-command login block in $file"
   fi
 }
 
@@ -2329,9 +2801,29 @@ ssh_setup_keys() {
   existing="$(ssh_count_keys)"
 
   if [ -n "$OPT_PUBKEY" ]; then
-    ssh_install_pubkey "$OPT_PUBKEY"
+    if [ "$OPT_DRY_RUN" -eq 1 ] && [ "$PUBKEY_MODE" = "url" ]; then
+      SSH_KEY_SOURCE="provided"
+      detail "Would fetch and install public key(s) from $PUBKEY_TARGET into $(ssh_authorized_keys_path)"
+      return 0
+    fi
+    local -a keys_to_install=()
+    if [ "${#RESOLVED_PUBKEYS[@]}" -gt 0 ]; then
+      keys_to_install=("${RESOLVED_PUBKEYS[@]}")
+    else
+      keys_to_install=("$OPT_PUBKEY")
+    fi
+    local k
+    for k in "${keys_to_install[@]}"; do
+      ssh_install_pubkey "$k"
+    done
     SSH_KEY_SOURCE="provided"
-    ok "Installed the supplied public key for '$OPT_USERNAME'"
+    if [ "$OPT_DRY_RUN" -eq 1 ]; then
+      detail "Would install $(pluralize "${#keys_to_install[@]}" "supplied public key") for '$OPT_USERNAME'"
+    elif [ "${#keys_to_install[@]}" -eq 1 ]; then
+      ok "Installed the supplied public key for '$OPT_USERNAME'"
+    else
+      ok "Installed ${#keys_to_install[@]} supplied public keys for '$OPT_USERNAME'"
+    fi
     return 0
   fi
 
@@ -2725,6 +3217,114 @@ CONF
   committed=1
 )
 
+# Check sshd -T output for AllowUsers/DenyUsers/AllowGroups/DenyGroups rules
+# that unconditionally exclude $1. When $3 is 1, fail fatally (triggering SSH
+# rollback inside ssh_configure); otherwise emit a warning.
+ssh_check_user_access_policy() {
+  local target_user="$1" effective="$2" strict="${3:-0}"
+  local line tok pat host_part matched=0 has_allow=0 msg=""
+
+  while IFS= read -r line; do
+    set -f
+    # shellcheck disable=SC2086
+    for tok in ${line#denyusers }; do
+      [[ "$tok" == !* ]] && continue
+      if [[ "$tok" == *@* ]]; then
+        host_part="${tok#*@}"
+        [ "$host_part" = "*" ] || continue
+        pat="${tok%%@*}"
+      else
+        pat="$tok"
+      fi
+      # shellcheck disable=SC2053
+      if [[ "$target_user" == $pat ]]; then
+        msg="Existing SSH DenyUsers policy blocks '$target_user'."
+        break 2
+      fi
+    done
+    set +f
+  done < <(grep -E '^denyusers ' <<<"$effective" || true)
+  set +f
+
+  if [ -z "$msg" ]; then
+    while IFS= read -r line; do
+      set -f
+      # shellcheck disable=SC2086
+      for tok in ${line#allowusers }; do
+        has_allow=1
+        [[ "$tok" == !* ]] && continue
+        pat="${tok%%@*}"
+        # shellcheck disable=SC2053
+        if [[ "$target_user" == $pat ]]; then
+          matched=1
+        fi
+      done
+      set +f
+    done < <(grep -E '^allowusers ' <<<"$effective" || true)
+    set +f
+    if [ "$has_allow" -eq 1 ] && [ "$matched" -eq 0 ]; then
+      msg="Existing SSH AllowUsers policy excludes '$target_user'."
+    fi
+  fi
+
+  local user_groups="" grp
+  if [ -z "$msg" ] && id -Gn "$target_user" >/dev/null 2>&1; then
+    user_groups="$(id -Gn "$target_user" 2>/dev/null || true)"
+    if [ -n "$user_groups" ]; then
+      while IFS= read -r line; do
+        set -f
+        # shellcheck disable=SC2086
+        for tok in ${line#denygroups }; do
+          [[ "$tok" == !* ]] && continue
+          # shellcheck disable=SC2086
+          for grp in $user_groups; do
+            # shellcheck disable=SC2053
+            if [[ "$grp" == $tok ]]; then
+              msg="Existing SSH DenyGroups policy blocks '$target_user' (group '$grp')."
+              break 3
+            fi
+          done
+        done
+        set +f
+      done < <(grep -E '^denygroups ' <<<"$effective" || true)
+      set +f
+
+      if [ -z "$msg" ]; then
+        has_allow=0
+        matched=0
+        while IFS= read -r line; do
+          set -f
+          # shellcheck disable=SC2086
+          for tok in ${line#allowgroups }; do
+            has_allow=1
+            [[ "$tok" == !* ]] && continue
+            # shellcheck disable=SC2086
+            for grp in $user_groups; do
+              # shellcheck disable=SC2053
+              if [[ "$grp" == $tok ]]; then
+                matched=1
+              fi
+            done
+          done
+          set +f
+        done < <(grep -E '^allowgroups ' <<<"$effective" || true)
+        set +f
+        if [ "$has_allow" -eq 1 ] && [ "$matched" -eq 0 ]; then
+          msg="Existing SSH AllowGroups policy excludes '$target_user'."
+        fi
+      fi
+    fi
+  fi
+
+  if [ -n "$msg" ]; then
+    if [ "$strict" -eq 1 ]; then
+      die "$msg"
+    else
+      warn "$msg"
+    fi
+  fi
+}
+
 ssh_validate_key_policy() {
   local addr effective root_policy connection="${SSH_CONNECTION:-}"
   for addr in 198.51.100.1 10.0.0.1 2001:db8::1 ${connection%% *}; do
@@ -2735,12 +3335,14 @@ ssh_validate_key_policy() {
       && grep -qx 'kbdinteractiveauthentication no' <<<"$effective" \
       && grep -qx 'authenticationmethods publickey' <<<"$effective" \
       || die "Existing SSH configuration overrides the requested key-only policy for $addr."
+    ssh_check_user_access_policy "$OPT_USERNAME" "$effective" 1
     root_policy="$(sshd -T -C "user=root,addr=$addr,host=$addr" 2>&1)" \
       || die "Could not evaluate root SSH policy."
     grep -qEx 'permitrootlogin (prohibit-password|without-password)' <<<"$root_policy" \
       && grep -qx 'pubkeyauthentication yes' <<<"$root_policy" \
       && grep -qx 'authenticationmethods publickey' <<<"$root_policy" \
       || die "Existing SSH configuration prevents root key access at $addr."
+    ssh_check_user_access_policy "root" "$root_policy" 1
   done
 }
 
@@ -2758,7 +3360,45 @@ ssh_validate_local_policy() {
     if [ "$OPT_USERNAME" = root ] && ! grep -qx 'permitrootlogin yes' <<<"$effective"; then
       die "An existing Match rule blocks root LAN SSH login."
     fi
+    ssh_check_user_access_policy "$OPT_USERNAME" "$effective" 1
   done
+}
+
+# Keep previously installed managed ingress-lockdown and fail2ban configs in
+# sync when --ssh-port changes on targeted reruns (e.g. --only=ssh,verify).
+sync_managed_ssh_port() {
+  local ingress_script=/usr/local/sbin/server-init-ingress
+  if [ -z "$OPT_LOCKDOWN_INTERFACES" ] && [ -f "$ingress_script" ] \
+      && grep -q 'Managed by ubuntu-setup.sh' "$ingress_script" 2>/dev/null; then
+    local updated_ingress
+    updated_ingress="$(awk -v p="$(printf 'PORTS=%q' "$OPT_SSH_PORT")" '
+      /^PORTS=/ && !done { print p; done = 1; next }
+      { print }
+    ' "$ingress_script" 2>/dev/null || true)"
+    if [ -n "$updated_ingress" ] && write_file "$ingress_script" 0755 "$updated_ingress"; then
+      run systemctl reload-or-restart server-init-ingress.service \
+        || die "Could not update persistent ingress guard for SSH port $OPT_SSH_PORT."
+      run "$ingress_script" --check \
+        || die "Updated ingress guard failed verification for SSH port $OPT_SSH_PORT."
+      ok "Updated persistent ingress lockdown for SSH port $OPT_SSH_PORT"
+    fi
+  fi
+
+  local f2b_jail=/etc/fail2ban/jail.d/90-server-init.local
+  if ! is_enabled fail2ban && [ -f "$f2b_jail" ] \
+      && grep -q '^# Managed by ubuntu-setup.sh' "$f2b_jail" 2>/dev/null; then
+    local updated_jail
+    updated_jail="$(awk -v p="port     = ${OPT_SSH_PORT}" '
+      /^port[ \t]*=/ && !done { print p; done = 1; next }
+      { print }
+    ' "$f2b_jail" 2>/dev/null || true)"
+    if [ -n "$updated_jail" ] && write_file "$f2b_jail" 0644 "$updated_jail"; then
+      if systemctl is-active --quiet fail2ban; then
+        run systemctl restart fail2ban || warn "Updated $f2b_jail to port $OPT_SSH_PORT, but fail2ban failed to restart."
+      fi
+      detail "Updated fail2ban SSH jail port to $OPT_SSH_PORT"
+    fi
+  fi
 }
 
 fn_ssh() {
@@ -2768,11 +3408,21 @@ fn_ssh() {
     apt_install "SSH and sudo" openssh-server openssh-client sudo || die "Could not install SSH dependencies."
   fi
   if [ -n "$OPT_PUBKEY" ] && [ "$OPT_DRY_RUN" -eq 0 ]; then
-    local pubkey_check="$OPT_PUBKEY"
-    if [[ "$OPT_PUBKEY" =~ $SSH_PUBKEY_RE ]]; then
-      pubkey_check="${BASH_REMATCH[5]}"
+    if [ "$PUBKEY_MODE" = "url" ]; then
+      detail "Fetching SSH public key(s) from $PUBKEY_TARGET"
+      fetch_remote_pubkeys "$PUBKEY_TARGET"
+    elif [ "${#RESOLVED_PUBKEYS[@]}" -eq 0 ]; then
+      RESOLVED_PUBKEYS=("$OPT_PUBKEY")
     fi
-    call_logged ssh-keygen -lf /dev/stdin <<<"$pubkey_check" || die "The supplied public key is invalid."
+    local k pubkey_check
+    for k in "${RESOLVED_PUBKEYS[@]}"; do
+      pubkey_check="$k"
+      if [[ "$k" =~ $SSH_PUBKEY_RE ]]; then
+        pubkey_check="${BASH_REMATCH[5]}"
+      fi
+      call_logged ssh-keygen -lf /dev/stdin <<<"$pubkey_check" \
+        || die "A supplied public key failed cryptographic validation."
+    done
   fi
   ssh_create_user
   ssh_setup_keys
@@ -2786,28 +3436,40 @@ fn_ssh() {
   if [ "$OPT_SSH_PORT_SET" -eq 1 ]; then
     SSH_LISTEN_PORTS="$OPT_SSH_PORT"
     SSH_GUARD_PORTS="$OPT_SSH_PORT"
-    if [ -n "$OPT_LOCKDOWN_INTERFACES" ] && [ "$OPT_DRY_RUN" -eq 0 ]; then
-      configure_ingress_guard
+    if [ "$OPT_DRY_RUN" -eq 0 ]; then
+      if [ -n "$OPT_LOCKDOWN_INTERFACES" ]; then
+        configure_ingress_guard
+      else
+        sync_managed_ssh_port
+      fi
     fi
   fi
 
+  local ssh_ports_str="${SSH_LISTEN_PORTS:-$OPT_SSH_PORT}"
+  ssh_ports_str="${ssh_ports_str//$'\n'/, }"
+
+  if [ "$OPT_DRY_RUN" -eq 1 ]; then
+    detail "Would configure sshd on port(s) $ssh_ports_str for '$OPT_USERNAME'"
+    return 0
+  fi
+
   local pw_status=""
-  if [ "$OPT_DRY_RUN" -eq 0 ] && have passwd; then
+  if have passwd; then
     pw_status="$(passwd -S "$OPT_USERNAME" 2>/dev/null | awk '{print $2}' || true)"
   fi
 
   if local_access_enabled; then
-    ok "sshd port $OPT_SSH_PORT: LAN password login enabled for '$OPT_USERNAME'"
-    if [ "$OPT_DRY_RUN" -eq 0 ] && [ "$pw_status" != P ]; then
+    ok "sshd port(s) $ssh_ports_str: LAN password login enabled for '$OPT_USERNAME'"
+    if [ "$pw_status" != P ]; then
       warn "'$OPT_USERNAME' needs an unlocked password: run 'sudo passwd $OPT_USERNAME'. No password was set or unlocked by setup."
     fi
   elif [ "$OPT_SSH_KEY_ONLY" -eq 1 ]; then
-    ok "sshd listening on port $OPT_SSH_PORT (keys required; root keys permitted)"
+    ok "sshd listening on port(s) $ssh_ports_str (keys required; root keys permitted)"
   else
-    ok "sshd listening on port $OPT_SSH_PORT (system authentication preserved)"
+    ok "sshd listening on port(s) $ssh_ports_str (system authentication preserved)"
   fi
 
-  if [ "$OPT_DRY_RUN" -eq 0 ] && [ "$pw_status" = L ] && have sshd \
+  if [ "$pw_status" = L ] && have sshd \
       && sshd -T -C "user=$OPT_USERNAME,addr=127.0.0.1,host=127.0.0.1" 2>/dev/null | grep -qx 'usepam no'; then
     warn "sshd has 'UsePAM no' while '$OPT_USERNAME' is locked in /etc/shadow; OpenSSH rejects even key login until UsePAM yes is enabled or a password is set."
   fi
@@ -2877,8 +3539,10 @@ configure_ingress_guard() {
     apt_ensure_lists || die "Could not refresh ingress firewall dependencies."
     apt_install "ingress firewall" iptables || die "Could not install ingress firewall tools."
   fi
+  local guard_ports_clean
+  guard_ports_clean="$(printf '%s\n' "${SSH_GUARD_PORTS:-$OPT_SSH_PORT}" | sed '/^$/d' | paste -sd' ' -)"
   body="$(printf '#!/usr/bin/env bash\nset -euo pipefail\nINTERFACES=%q\nALLOW=%q\nPORTS=%q\n' \
-    "$OPT_LOCKDOWN_INTERFACES" "$OPT_SSH_ALLOW" "${SSH_GUARD_PORTS:-$OPT_SSH_PORT}")
+    "$OPT_LOCKDOWN_INTERFACES" "$OPT_SSH_ALLOW" "${guard_ports_clean:-$OPT_SSH_PORT}")
 $(cat <<'SCRIPT'
 # Managed by ubuntu-setup.sh. --check verifies without altering live rules.
 mode="${1:-apply}"
@@ -3031,7 +3695,11 @@ fn_firewall() {
     listeners="$(ss -H -lntu 2>/dev/null | awk '{print $1, $5}' || true)"
     while read -r protocol port; do
       [ -n "$port" ] || continue
-      case "$port" in 127.*|\[::1\]:*|\[::1%*\]:*|::1:*|::1%*:*) continue ;; esac
+      case "$port" in
+        127.*|\[::1\]:*|\[::1%*\]:*|\[::1\]%*:*|::1:*|::1%*:*|\[::[fF][fF][fF][fF]:127.*\]:*|\[::[fF][fF][fF][fF]:127.*\]%*:*)
+          continue
+          ;;
+      esac
       port="${port##*:}"
       case "$protocol:$port" in udp:68|udp:546|udp:123) continue ;; esac
       case "$port" in 22|"$OPT_SSH_PORT") continue ;; esac
@@ -3050,7 +3718,11 @@ fn_firewall() {
 
   if [ "$OPT_RESET_FIREWALL" -eq 1 ]; then
     run_sh "ufw --force reset" || die "$ufw_fail"
-    warn "Existing UFW rules were wiped by --reset-firewall."
+    if [ "$OPT_DRY_RUN" -eq 1 ]; then
+      detail "Would reset existing UFW rules (--reset-firewall)"
+    else
+      warn "Existing UFW rules were wiped by --reset-firewall."
+    fi
   fi
 
   if ! ufw status 2>/dev/null | grep -qi '^Status: active'; then
@@ -3093,7 +3765,11 @@ fn_firewall() {
 
   run_sh "ufw --force enable" || die "$ufw_fail"
   FIREWALL_APPLIED=1
-  ok "UFW enabled"
+  if [ "$OPT_DRY_RUN" -eq 1 ]; then
+    detail "Would enable UFW"
+  else
+    ok "UFW enabled"
+  fi
 
   if [ -n "$OPT_LOCKDOWN_INTERFACES" ]; then
     detail "Public container ports are blocked by the separate ingress guard"
@@ -3111,15 +3787,23 @@ fn_fail2ban() {
     f2b_pkgs+=(nftables)
   fi
   apt_ensure_lists || die "apt-get update failed. Check network and mirror configuration."
-  apt_install "fail2ban" "${f2b_pkgs[@]}" || die "Could not install fail2ban."
+  if ! apt_install "fail2ban" "${f2b_pkgs[@]}"; then
+    if [ "$OS_BASE_ID" = "ubuntu" ] && have apt-cache && ! apt-cache show fail2ban >/dev/null 2>&1; then
+      die "Could not install fail2ban (package not found; enable Ubuntu's 'universe' repository or re-run with --skip=fail2ban)."
+    fi
+    die "Could not install fail2ban."
+  fi
 
   if [ -f /etc/fail2ban/jail.local ] && ! grep -q '^# Managed by ' /etc/fail2ban/jail.local 2>/dev/null; then
     detail "Existing fail2ban policy preserved"
     return 0
   fi
   local jail=/etc/fail2ban/jail.d/90-server-init.local
-  local ssh_ports content
+  local ssh_ports banaction_lines="" content
   ssh_ports="$(printf '%s\n' "${SSH_LISTEN_PORTS:-$OPT_SSH_PORT}" | sed '/^$/d' | sort -nu | paste -sd, -)"
+  if ! have iptables && have nft; then
+    banaction_lines=$'\nbanaction = nftables\nbanaction_allports = nftables[type=allports]'
+  fi
   content="$(cat <<CONF
 # Managed by ubuntu-setup.sh (Ubuntu Server Setup).
 
@@ -3127,7 +3811,7 @@ fn_fail2ban() {
 bantime  = 1h
 findtime = 10m
 maxretry = 4
-ignoreip = 127.0.0.1/8 ::1
+ignoreip = 127.0.0.1/8 ::1${banaction_lines}
 
 [sshd]
 enabled  = true
@@ -3152,6 +3836,10 @@ CONF
   fi
 
   run touch /var/log/fail2ban.log
+  run chmod 0640 /var/log/fail2ban.log || true
+  if getent group adm >/dev/null 2>&1; then
+    run chown root:adm /var/log/fail2ban.log || true
+  fi
 
   run systemctl enable fail2ban || die "Could not enable fail2ban."
   if run systemctl restart fail2ban; then
@@ -3301,8 +3989,12 @@ apply_sysctl_dropin() {
   fi
 }
 
+sysctl_key_supported() {
+  [ ! -d /proc/sys ] || [ -e "/proc/sys/${1//./\/}" ]
+}
+
 harden_sysctl() {
-  local ipv6_conf=""
+  local ipv6_conf="" extra_net="" extra_kern="" extra_fs=""
   if [ -d /proc/sys/net/ipv6 ]; then
     ipv6_conf="
 net.ipv6.conf.all.accept_redirects = 0
@@ -3310,13 +4002,28 @@ net.ipv6.conf.default.accept_redirects = 0
 net.ipv6.conf.all.accept_source_route = 0
 net.ipv6.conf.default.accept_source_route = 0"
   fi
+  if sysctl_key_supported net.ipv4.tcp_rfc1337; then
+    extra_net=$'\nnet.ipv4.tcp_rfc1337 = 1'
+  fi
+  if sysctl_key_supported kernel.dmesg_restrict; then
+    extra_kern=$'\nkernel.dmesg_restrict = 1'
+  fi
+  if sysctl_key_supported fs.protected_fifos; then
+    extra_fs="${extra_fs}"$'\nfs.protected_fifos = 2'
+  fi
+  if sysctl_key_supported fs.protected_regular; then
+    extra_fs="${extra_fs}"$'\nfs.protected_regular = 2'
+  fi
+  if sysctl_key_supported fs.suid_dumpable; then
+    extra_fs="${extra_fs}"$'\nfs.suid_dumpable = 0'
+  fi
 
   local conf
   conf="$(cat <<CONF
 # Managed by ubuntu-setup.sh (Ubuntu Server Setup).
 # Deliberately absent: net.ipv4.ip_forward - container runtimes manage it.
 
-net.ipv4.tcp_syncookies = 1
+net.ipv4.tcp_syncookies = 1${extra_net}
 
 net.ipv4.conf.all.rp_filter = 2
 net.ipv4.conf.default.rp_filter = 2
@@ -3335,10 +4042,10 @@ net.ipv4.conf.default.accept_source_route = 0${ipv6_conf}
 net.ipv4.icmp_echo_ignore_broadcasts = 1
 net.ipv4.icmp_ignore_bogus_error_responses = 1
 
-kernel.kptr_restrict = 2
+kernel.kptr_restrict = 2${extra_kern}
 
 fs.protected_symlinks = 1
-fs.protected_hardlinks = 1
+fs.protected_hardlinks = 1${extra_fs}
 CONF
 )"
 
@@ -3521,7 +4228,13 @@ IdleAction=ignore
 CONF
 )"
   if write_file /etc/systemd/logind.conf.d/99-server-init.conf 0644 "$conf"; then
-    ok "Lid-close and idle sleep disabled in logind (takes effect after reboot)"
+    if [ "$OPT_DRY_RUN" -eq 0 ] \
+        && [ "$(systemctl show -p CanReload --value systemd-logind.service 2>/dev/null || echo no)" = "yes" ] \
+        && run systemctl reload systemd-logind.service; then
+      ok "Lid-close and idle sleep disabled in logind (active policy reloaded)"
+    else
+      ok "Lid-close and idle sleep disabled in logind (takes effect after reboot)"
+    fi
   else
     detail "Lid and idle settings already in place"
   fi
@@ -3725,6 +4438,13 @@ UNIT
   local udev_rule='ACTION=="add|move", SUBSYSTEM=="net", ENV{DEVTYPE}=="wlan", TAG+="systemd", ENV{SYSTEMD_WANTS}+="server-init-wifi-power.service"'
   write_file /etc/udev/rules.d/99-server-init-wifi-power.rules 0644 "$udev_rule" || true
 
+  if [ -d /etc/NetworkManager ]; then
+    write_file /etc/NetworkManager/conf.d/99-server-init-wifi-powersave.conf 0644 \
+      '# Managed by ubuntu-setup.sh (Ubuntu Server Setup).
+[connection]
+wifi.powersave = 2' || true
+  fi
+
   run systemctl daemon-reload || true
   if have udevadm; then
     run udevadm control --reload-rules || true
@@ -3854,7 +4574,7 @@ fn_swap() {
     return 0
   fi
 
-  if [ -e /swapfile ] || [ -L /swapfile ] || { [ -f /etc/fstab ] && grep -qE '^/swapfile[[:space:]]' /etc/fstab; }; then
+  if [ -e /swapfile ] || [ -L /swapfile ] || { [ -f /etc/fstab ] && grep -qE '^[[:space:]]*/swapfile([[:space:]]|$)' /etc/fstab; }; then
     step_skip "Existing swapfile or fstab entry preserved"
     return 0
   fi
@@ -3889,10 +4609,12 @@ fn_swap() {
   if [ -z "$fstype" ]; then
     fstype="$(df -PT / 2>/dev/null | awk 'NR==2 {print $2}' || true)"
   fi
-  if [ "$fstype" = zfs ]; then
-    step_skip "ZFS root filesystem does not support swapfiles"
-    return 0
-  fi
+  case "$fstype" in
+    zfs|overlay|overlayfs|tmpfs|ramfs|nfs|nfs4|cifs|smb3|9p|fuse*)
+      step_skip "${fstype} root filesystem does not support swapfiles"
+      return 0
+      ;;
+  esac
 
   if [ "$OPT_DRY_RUN" -eq 1 ]; then
     detail "Would create a ${size_mb} MB swapfile at /swapfile"
@@ -3925,8 +4647,9 @@ fn_swap() {
     return 0
   fi
   SWAPFILE_STAGING=""
+  SWAP_CREATED=1
 
-  if ! grep -qE '^/swapfile([[:space:]]|$)' /etc/fstab 2>/dev/null; then
+  if ! grep -qE '^[[:space:]]*/swapfile([[:space:]]|$)' /etc/fstab 2>/dev/null; then
     local fstab_line='/swapfile none swap sw 0 0'
     if [ -s /etc/fstab ] && [ -n "$(tail -c 1 /etc/fstab 2>/dev/null || true)" ]; then
       fstab_line=$'\n'"$fstab_line"
@@ -3997,14 +4720,14 @@ $origins
 };
 
 Unattended-Upgrade::Package-Blacklist {
-        "docker-ce";
-        "docker-ce-cli";
-        "containerd.io";
-        "docker-buildx-plugin";
-        "docker-compose-plugin";
-        "docker.io";
-        "containerd";
-        "runc";
+        "^docker-ce$";
+        "^docker-ce-cli$";
+        "^containerd[.]io$";
+        "^docker-buildx-plugin$";
+        "^docker-compose-plugin$";
+        "^docker[.]io$";
+        "^containerd$";
+        "^runc$";
 };
 
 $reboot_policy
@@ -4051,7 +4774,9 @@ CONF
 
   run systemctl enable --now unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer \
     || die "Could not enable automatic security updates and their timers."
-  if [ -n "$OPT_AUTO_REBOOT" ]; then
+  if [ "$OPT_DRY_RUN" -eq 1 ]; then
+    detail "Would enable automatic security updates${OPT_AUTO_REBOOT:+ (auto-reboot at $OPT_AUTO_REBOOT)}"
+  elif [ -n "$OPT_AUTO_REBOOT" ]; then
     ok "Security updates applied automatically; reboots at ${OPT_AUTO_REBOOT} when needed"
   else
     ok "Security updates applied automatically; reboots stay manual"
@@ -4086,15 +4811,45 @@ fn_verify() {
   if [ "$check_ssh" -eq 1 ]; then
     run sshd -t || die "Final SSH configuration validation failed. Keep this session open."
     if have ss; then
-      local port
+      local port attempt listening
       for port in ${SSH_LISTEN_PORTS:-$OPT_SSH_PORT}; do
-        run_sh "ss -ltnH 'sport = :${port}' | grep -q ." \
+        listening=0
+        for attempt in 1 2 3 4 5; do
+          if run_sh "ss -ltnH 'sport = :${port}' | grep -q ."; then
+            listening=1
+            break
+          fi
+          sleep 0.3 2>/dev/null || sleep 1
+        done
+        [ "$listening" -eq 1 ] \
           || die "Nothing is listening on SSH port $port. Keep this session open and check 'systemctl status ssh'."
       done
     else
       warn "ss (iproute2) is unavailable; skipped live SSH port listener check."
     fi
-    if [ "$OPT_SSH_KEY_ONLY" -eq 1 ]; then ssh_validate_key_policy; fi
+    if [ "$OPT_SSH_KEY_ONLY" -eq 1 ] \
+        || { is_verify_only && [ -f /etc/ssh/sshd_config.d/00-server-init-auth.conf ]; }; then
+      ssh_validate_key_policy
+    elif local_access_enabled; then
+      ssh_validate_local_policy
+    elif is_verify_only && [ -f /etc/ssh/sshd_config ] \
+        && grep -q '^# BEGIN setup.sh local SSH$' /etc/ssh/sshd_config 2>/dev/null; then
+      local saved_user="$OPT_USERNAME" local_block_user=""
+      local_block_user="$(awk '
+        $0 == "# BEGIN setup.sh local SSH" { inside = 1; next }
+        $0 == "# END setup.sh local SSH" { inside = 0; next }
+        inside && tolower($1) == "match" && tolower($2) == "user" { print $3; exit }
+      ' /etc/ssh/sshd_config 2>/dev/null || true)"
+      if [ -n "$local_block_user" ]; then
+        OPT_USERNAME="$local_block_user"
+        ssh_validate_local_policy
+        OPT_USERNAME="$saved_user"
+      fi
+    else
+      local verify_eff=""
+      verify_eff="$(sshd -T -C "user=$OPT_USERNAME,addr=127.0.0.1,host=127.0.0.1" 2>/dev/null || true)"
+      [ -n "$verify_eff" ] && ssh_check_user_access_policy "$OPT_USERNAME" "$verify_eff" 0
+    fi
     ok "SSH listening ports and configuration verified"
   else
     detail "sshd not installed or active; skipping SSH listener verification"
@@ -4111,6 +4866,22 @@ fn_verify() {
     run systemctl is-active --quiet server-init-ingress.service \
       && run /usr/local/sbin/server-init-ingress --check \
       || die "Persistent public ingress protection failed final verification."
+    if [ "$check_ssh" -eq 1 ] && [ -r /usr/local/sbin/server-init-ingress ]; then
+      local guard_allow="" guard_ports="" p
+      guard_allow="$(awk -F= '/^ALLOW=/ {val=$2; gsub(/["'\''[:space:]]/, "", val); print val; exit}' /usr/local/sbin/server-init-ingress 2>/dev/null || true)"
+      guard_ports="$(awk '/^PORTS=/ {sub(/^PORTS=/, ""); gsub(/\\n/, " "); gsub(/[^0-9]+/, " "); print; exit}' /usr/local/sbin/server-init-ingress 2>/dev/null || true)"
+      if [ -n "$guard_allow" ] && [ "$guard_allow" != "none" ]; then
+        for p in ${SSH_LISTEN_PORTS:-$OPT_SSH_PORT}; do
+          if ! [[ " $guard_ports " == *" $p "* ]]; then
+            if [ -n "$OPT_LOCKDOWN_INTERFACES" ] || [ "$OPT_SSH_PORT_SET" -eq 1 ]; then
+              die "Persistent ingress guard PORTS ($guard_ports) does not allow active SSH port $p."
+            else
+              warn "Persistent ingress guard PORTS ($guard_ports) does not include SSH port $p."
+            fi
+          fi
+        done
+      fi
+    fi
   fi
 
   if [ "$FAIL2BAN_CONFIGURED" -eq 1 ] \
@@ -4119,11 +4890,102 @@ fn_verify() {
     if ! call_logged timeout 5 fail2ban-client status recidive; then
       warn "The fail2ban recidive jail is unavailable."
     fi
+    if [ "$check_ssh" -eq 1 ] && [ -r /etc/fail2ban/jail.d/90-server-init.local ]; then
+      local f2b_ports="" fp
+      f2b_ports="$(awk -F= '/^[ \t]*port[ \t]*=/ {val=$2; gsub(/[,[:space:]]+/, " ", val); print val; exit}' /etc/fail2ban/jail.d/90-server-init.local 2>/dev/null || true)"
+      if [ -n "$f2b_ports" ]; then
+        for fp in ${SSH_LISTEN_PORTS:-$OPT_SSH_PORT}; do
+          if ! [[ " $f2b_ports " == *" $fp "* ]]; then
+            warn "fail2ban SSH jail ports (${f2b_ports# }) do not include active SSH port $fp."
+          fi
+        done
+      fi
+    fi
   elif have fail2ban-client && systemctl is-active --quiet fail2ban; then
     run timeout 5 fail2ban-client ping || die "fail2ban is active but did not respond to ping."
   fi
 
+  if [ "$SWAP_CREATED" -eq 1 ] && have swapon; then
+    if [ -z "$(swapon --show --noheadings 2>/dev/null || true)" ]; then
+      die "Swapfile was created during setup but no active swap was detected."
+    fi
+  fi
+
+  verify_sysctl_drift
+  verify_managed_units
   verify_authorized_keys
+}
+
+verify_sysctl_drift() {
+  local proc_root="${SYSCTL_PROC_ROOT:-/proc/sys}"
+  local dropin_dir="${SYSCTL_DROPIN_DIR:-/etc/sysctl.d}"
+  [ -d "$proc_root" ] || return 0
+  local is_ct=0
+  if in_container; then is_ct=1; fi
+
+  local dropin line key expected proc_path live_val is_floor
+  for dropin in \
+      "${dropin_dir}/99-zzz-server-init-hardening.conf" \
+      "${dropin_dir}/99-zzz-server-init-tuning.conf" \
+      "${dropin_dir}/99-zzz-server-init-swap.conf"; do
+    [ -f "$dropin" ] && [ -r "$dropin" ] || continue
+    while IFS= read -r line; do
+      [[ "$line" =~ ^[[:space:]]*([a-z0-9_.]+)[[:space:]]*=[[:space:]]*(.+)$ ]] || continue
+      key="${BASH_REMATCH[1]}"
+      expected="${BASH_REMATCH[2]}"
+      expected="${expected%"${expected##*[![:space:]]}"}"
+      proc_path="${proc_root}/${key//./\/}"
+      [ -r "$proc_path" ] || continue
+      if [ "$is_ct" -eq 1 ] && [ ! -w "$proc_path" ]; then
+        continue
+      fi
+      live_val="$(tr -s '[:space:]' ' ' <"$proc_path" 2>/dev/null || true)"
+      live_val="${live_val#"${live_val%%[![:space:]]*}"}"
+      live_val="${live_val%"${live_val##*[![:space:]]}"}"
+      [ -n "$live_val" ] || continue
+
+      is_floor=0
+      case "$key" in
+        net.core.somaxconn|net.ipv4.tcp_max_syn_backlog|fs.inotify.max_user_watches|fs.inotify.max_user_instances|vm.max_map_count)
+          is_floor=1
+          ;;
+      esac
+      if [ "$is_floor" -eq 1 ] && [[ "$live_val" =~ ^[0-9]+$ ]] && [[ "$expected" =~ ^[0-9]+$ ]]; then
+        if [ "$live_val" -lt "$expected" ]; then
+          warn "Kernel sysctl drift: '$key' is $live_val (expected >= $expected from ${dropin##*/})."
+        fi
+      elif [ "$live_val" != "$expected" ]; then
+        warn "Kernel sysctl drift: '$key' is '$live_val' (expected '$expected' from ${dropin##*/})."
+      fi
+    done <"$dropin"
+  done
+}
+
+verify_managed_units() {
+  if [ -f /etc/apt/apt.conf.d/52-server-init ] && have systemctl; then
+    local unit
+    for unit in unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer; do
+      if ! systemctl is-enabled "$unit" >/dev/null 2>&1; then
+        warn "Automatic security updates unit '$unit' is disabled."
+      fi
+    done
+  fi
+
+  if ! in_container; then
+    if [ -f /etc/systemd/logind.conf.d/99-server-init.conf ] && [ -d /etc/systemd/system ]; then
+      local target
+      for target in sleep.target suspend.target hibernate.target hybrid-sleep.target; do
+        if [ "$(readlink "/etc/systemd/system/$target" 2>/dev/null || true)" != "/dev/null" ]; then
+          warn "Power target '$target' is not masked (/etc/systemd/system/$target)."
+        fi
+      done
+    fi
+    if [ -f /etc/systemd/system/cpu-performance-governor.service ] && have systemctl; then
+      if [ "$(systemctl is-enabled cpu-performance-governor.service 2>/dev/null || true)" != "enabled" ]; then
+        warn "cpu-performance-governor.service is disabled."
+      fi
+    fi
+  fi
 }
 
 verify_authorized_keys() {
@@ -4145,8 +5007,14 @@ verify_authorized_keys() {
 
   count="$(ssh_count_keys)"
   if [ ! -s "$f" ] || [ "${count:-0}" -eq 0 ]; then
-    [ "$OPT_SSH_KEY_ONLY" -eq 0 ] || die "Key-only SSH is enabled but '$OPT_USERNAME' has no authorized_keys."
-    detail "No authorized_keys for '$OPT_USERNAME'; sshd falls back to whatever it was already configured to accept"
+    local stubs
+    stubs="$(ssh_count_cloudinit_stubs)"
+    [ "$OPT_SSH_KEY_ONLY" -eq 0 ] || die "Key-only SSH is enabled but '$OPT_USERNAME' has no usable authorized_keys."
+    if [ "${stubs:-0}" -gt 0 ]; then
+      warn "$f only contains cloud-init forced-exit stub(s); direct SSH key login as '$OPT_USERNAME' is blocked until --pubkey is supplied or $f is updated."
+    else
+      detail "No authorized_keys for '$OPT_USERNAME'; sshd falls back to whatever it was already configured to accept"
+    fi
     return 0
   fi
 

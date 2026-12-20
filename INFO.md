@@ -10,6 +10,9 @@ access on physical desktops/laptops. Existing unattended workflows continue to
 work:
 
 - `--exclude` aliases `--skip`; `--only` remains available for targeted runs.
+- Value options accept both `--option=VALUE` and `--option VALUE`; short flags
+  `-h`, `-V`, `-n`, and `-v` alias `--help`, `--version`, `--dry-run`, and
+  `--verbose`.
 - Removed software components (`docker`, `dokploy`, `cloudflared`, `bun`) are
   warned and ignored in `--skip`, `--exclude`, and `--only`. An `--only` list
   containing only removed components logs a warning and exits 0 as a no-op.
@@ -37,14 +40,22 @@ shellcheck -S warning -e SC2034,SC1090 lib/ubuntu-setup.sh tests/*.sh
 git diff --check
 ```
 
-- `safety.sh`: CLI validation, deprecated component/flag handling, error log
-  file output and full path reporting, atomic/failed writes, symlinks, firewall
-  preservation, rescue passwords, unified power configuration, Bash syntax, and
-  truncated-download safety.
+- `safety.sh`: CLI validation (`--opt=val` and `--opt val`), multi-source
+  `--pubkey` (`@file`/path, `github:USER`, `https://`, fail-closed HTML/HTTP
+  rejection), read-only `--only=verify` preflight and sysctl drift detection,
+  deprecated component/flag handling, error log file output and full path
+  reporting, atomic/hidden-dotfile/failed writes, symlinks, interface-scoped
+  IPv6 loopback firewall preservation, cloud-init root forced-command stub
+  neutralisation and key deduplication, `AllowUsers`/`DenyUsers` lockout checks,
+  `/etc/hosts` FQDN/idempotent updates, swap filesystem guards, anchored
+  unattended-upgrades blacklists, rescue passwords, unified power configuration,
+  Bash syntax, and truncated-download safety.
 - `ui.sh`: instance classification, plain ASCII non-TTY output, interactive
-  UTF-8 TTY box geometry and responsive wrapping, locale/`NO_COLOR` gating,
-  verbose nesting, live spinner exit/cursor handling, warning summaries,
-  subshell recovery messages, and fatal error file logging.
+  UTF-8 TTY box geometry and responsive step/warning wrapping, `--only=verify`
+  `AUDIT` mode framing, multi-byte UTF-8 width and truncation safety under `C`
+  and UTF-8 locales, `NO_COLOR` gating, verbose nesting, live spinner
+  exit/cursor handling, warning summaries, subshell recovery messages, and fatal
+  error file logging.
 - `local-ssh.sh`: real OpenSSH policy checks in a mount namespace; hardware
   gating, LAN scope, key appends, retained ports/socket addresses, reruns,
   dry-run, and rollback. Requires root, OpenSSH, and mount namespaces.
@@ -71,16 +82,38 @@ sshd. Tests do not change host configuration.
   prints the last 20 log lines (when present) and the full absolute log path to
   standard error.
 - `write_file` returns 0 for changed content, 1 for unchanged. Real failures
-  exit even under `|| true`. It stages beside the destination and atomically
-  renames; symlinked destination files are refused.
-- `flock` serialises modifying runs. APT waits for dpkg locks without stopping
-  another updater. Setup never waits for its own cloud-init parent.
+  exit even under `|| true`. It stages into a hidden dotfile beside the
+  destination (`.<name>.tmp.XXXXXX`, ignored by `.d` scanners if interrupted)
+  and atomically renames; symlinked destination files are refused.
+- `flock` serialises modifying runs. APT waits for dpkg locks and running
+  `unattended-upgrade` runs without stopping another updater. Setup never waits
+  for its own cloud-init parent.
+- Base utilities stick to `main`-pocket packages (`bind9-dnsutils` rather than
+  obsolete `universe` transitional packages) so minimal Ubuntu images without
+  `universe` succeed cleanly.
 - Explicit SSH changes snapshot configuration and restore it after validation
   or restart failure. Provider firewalls and actual remote login are outside
-  these checks. Default runs retain ports and socket bind addresses.
+  these checks. Default runs retain ports and socket bind addresses. Explicit
+  `--ssh-port` changes also update any existing managed `server-init-ingress`
+  guard and `90-server-init.local` fail2ban jail on targeted reruns.
 - `--ssh-key-only` disables password/keyboard-interactive SSH while retaining
   root public-key login (`prohibit-password`), PAM, and the console password.
-  Existing conflicting policies fail validation.
+  Existing conflicting policies (including `AllowUsers`, `DenyUsers`,
+  `AllowGroups`, and `DenyGroups` exclusions) fail validation and trigger
+  rollback. Cloud-init `Please login as the user ...` forced-exit stubs are not
+  counted as usable keys and are automatically neutralised when the matching
+  key is explicitly authorised via `--pubkey`.
+- `--pubkey` accepts an inline OpenSSH key, a readable local key file (`@path`
+  or `/path`, `./path`, `../path`, max 64 KiB), `github:<username>`, or an
+  `https://` key URL (cleartext `http://` is refused). Every non-comment line
+  must match OpenSSH public-key syntax and pass `ssh-keygen -lf` before any key
+  is installed or `sshd` is reconfigured.
+- `--only=verify` runs in read-only `AUDIT` mode: preflight skips package
+  bootstrap, `apt` lock waiting, and NTP service mutation, while `verify`
+  checks persisted SSH policies (`00-server-init-auth.conf` and local LAN SSH
+  blocks), active listeners, `authorized_keys` `StrictModes`, UFW/ingress rules,
+  fail2ban jails and port coverage, live `/proc/sys` drift against managed
+  `sysctl.d` drop-ins, sleep target masks, and `unattended-upgrades` timers.
 - `--lockdown-interface` installs a separate mangle/PREROUTING guard before
   component installations. It filters both host and forwarded traffic on the
   named interfaces. Address-family transactions are separate; existing

@@ -29,10 +29,12 @@ List everything you can skip:
 curl -fsSL https://lilsnibbi.dev/scripts/ubuntu-setup.sh | bash -s -- --list
 ```
 
-Skip selected components:
+Skip selected components, fetch keys from GitHub, or audit an existing host:
 
 ```bash
 curl -fsSL https://lilsnibbi.dev/scripts/ubuntu-setup.sh | sudo bash -s -- --skip=ssh,fail2ban
+curl -fsSL https://lilsnibbi.dev/scripts/ubuntu-setup.sh | sudo bash -s -- --pubkey=github:YOUR_GITHUB_USER --ssh-key-only
+curl -fsSL https://lilsnibbi.dev/scripts/ubuntu-setup.sh | sudo bash -s -- --only=verify
 ```
 
 ## Defaults
@@ -46,12 +48,13 @@ curl -fsSL https://lilsnibbi.dev/scripts/ubuntu-setup.sh | sudo bash -s -- --ski
   active defaults.
 - Preserve existing swapfiles, package blacklists, and operator-owned fail2ban
   `jail.local` policies. Never lock the root rescue password.
-- Set UTC, enable security updates (automatic rebooting off), and apply unified
-  power management on non-container hosts: disable lid/idle sleep in logind
-  (takes effect after reboot), mask suspend/hibernate targets, set available CPU
-  governors to `performance` at boot, and disable Wi-Fi power saving on wireless
-  interfaces via systemd and udev (no-op on machines without cpufreq or Wi-Fi
-  hardware).
+- Set UTC (unless `--timezone` overrides it), enable security updates (automatic
+  rebooting off by default), and apply unified power management on non-container
+  hosts: disable lid/idle sleep in logind (reloaded immediately where systemd
+  supports live logind reload, otherwise active after reboot), mask
+  suspend/hibernate targets, set available CPU governors to `performance` at
+  boot, and disable Wi-Fi power saving on wireless interfaces via systemd, udev,
+  and NetworkManager (no-op on machines without cpufreq or Wi-Fi hardware).
 
 One modifying run executes at a time via `flock`. Package contention times out
 without killing another updater. Failed configuration writes stop the run
@@ -59,20 +62,30 @@ instead of silently reporting success.
 
 ## Options
 
+Options that take a value accept either `--option=VALUE` or `--option VALUE`.
+
 | Option | Purpose |
 | :--- | :--- |
 | `--skip=a,b` | Skip any components listed by `--list`. Repeated lists combine. |
+| `--only=a,b` | Run only the named components (`--only=verify` runs a read-only compliance & drift audit). |
 | `--list` | List every skippable component and exit without changing the host. |
-| `--dry-run` | Preview without applying provisioning commands. |
+| `--dry-run`, `-n` | Preview without applying provisioning commands. |
 | `--username=NAME` | Login account; default `root`. New accounts receive passwordless sudo. |
-| `--pubkey="ssh-..."` | Validate and append a public key. |
-| `--ssh-port=N` | Change the SSH port; otherwise preserve existing ports. |
+| `--pubkey=SOURCE` | Validate and install SSH key(s): inline `"ssh-..."`, `@/path/file` (or `/path/file`), `github:USER`, or `https://...`. |
+| `--ssh-port=N` | Change the SSH port (and sync managed lockdown/fail2ban rules); otherwise preserve existing ports. |
 | `--ssh-key-only` | Require a supplied key; disable SSH passwords, retain root key login. |
 | `--local` | Allow LAN (RFC1918) SSH passwords on confirmed physical desktops/laptops. |
 | `--lockdown-interface=IFACE[,IFACE]` | Block public service ingress on named interfaces before container NAT. |
 | `--ssh-allow=CIDR[,CIDR]\|none` | IPv4 SSH source allowlist for lockdown; `none` blocks public SSH too. |
-| `--help` | Show compact usage. |
-| `--version` | Show version. |
+| `--hostname=NAME` | Set system hostname and update `127.0.1.1` in `/etc/hosts` (with FQDN short alias). |
+| `--timezone=TZ\|keep` | Set a validated TZif timezone (default `UTC`, or `keep` to preserve current). |
+| `--auto-reboot=HH:MM` | Enable automatic unattended-upgrades reboot at a 24-hour time (e.g. `03:30`). |
+| `--remove-snapd` | Purge `snapd` during `tuning` and pin APT against reinstallation. |
+| `--reset-firewall` | Force-reset UFW rules before applying baseline firewall policy. |
+| `--verbose`, `-v` | Print nested per-step details on the console in addition to the log file. |
+| `--no-color` | Disable ANSI colors (also honours `NO_COLOR`). |
+| `--help`, `-h` | Show usage. |
+| `--version`, `-V` | Show version. |
 
 Older flags and removed software components (`docker`, `dokploy`, `cloudflared`,
 `bun`, `--ui=*`, `--ui-allow`, `--ui-public`, `--reinstall-dokploy`, `--base=*`)
