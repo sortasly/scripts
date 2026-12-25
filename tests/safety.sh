@@ -428,6 +428,160 @@ echo 'PASS: multi-source --pubkey (@file, github:USER, https://) validates and f
 )
 echo 'PASS: read-only --only=verify skips mutating preflight and detects live sysctl drift'
 
+# systemd-networkd-wait-online boot-stall drop-in: container/disabled skips,
+# dynamic binary resolution, idempotency, no service restart, and verify audit.
+(
+  assert test "$(wait_online_dropin_path)" = '/etc/systemd/system/systemd-networkd-wait-online.service.d/99-server-init.conf'
+
+  OPT_DRY_RUN=0
+  WAIT_ONLINE_DROPIN="$test_dir/wait-online.d/99-server-init.conf"
+  systemctl_calls=()
+  unit_state="enabled"
+  unit_state_rc=0
+  unit_load="loaded"
+  need_reload="no"
+  unit_cat_body=$'# /lib/systemd/system/systemd-networkd-wait-online.service\n[Unit]\nDescription=Wait for Network to be Configured\n[Service]\nType=oneshot\nExecStart=-/lib/systemd/systemd-networkd-wait-online --timeout=120\n[Install]\nWantedBy=network-online.target'
+  unit_show_exec=""
+  have() { [ "$1" = systemctl ] || command -v "$1" >/dev/null 2>&1; }
+  systemctl() {
+    systemctl_calls+=("$*")
+    case "$1" in
+      is-enabled)
+        [ -n "$unit_state" ] && printf '%s\n' "$unit_state"
+        return "$unit_state_rc"
+        ;;
+      cat)
+        [ -n "$unit_cat_body" ] || return 1
+        printf '%s\n' "$unit_cat_body"
+        return 0
+        ;;
+      show)
+        case "$*" in
+          *'LoadState'*) printf '%s\n' "$unit_load" ;;
+          *'ExecStart'*) printf '%s\n' "$unit_show_exec" ;;
+          *'NeedDaemonReload'*) printf '%s\n' "$need_reload" ;;
+        esac
+        return 0
+        ;;
+      daemon-reload) return 0 ;;
+      restart|reload|start|stop) die "Unexpected service action: systemctl $*" ;;
+      *) return 0 ;;
+    esac
+  }
+  audit_warnings=()
+  warn() { audit_warnings+=("$*"); }
+
+  # 1. Container hosts skip tuning and verify without writing or warning.
+  in_container() { return 0; }
+  tune_network_wait_online
+  assert test ! -e "$WAIT_ONLINE_DROPIN"
+  assert test "${#systemctl_calls[@]}" = 0
+  verify_managed_units
+  assert test "${#audit_warnings[@]}" = 0
+
+  # 2. Non-container hosts skip when unit is missing, disabled, masked, or static.
+  in_container() { return 1; }
+  for bad_case in 'not-found:1:not-found' 'disabled:1:loaded' 'masked:1:masked' 'static:0:loaded'; do
+    IFS=':' read -r unit_state unit_state_rc unit_load <<<"$bad_case"
+    systemctl_calls=()
+    tune_network_wait_online
+    assert test ! -e "$WAIT_ONLINE_DROPIN"
+    verify_managed_units
+    assert test "${#audit_warnings[@]}" = 0
+  done
+
+  # 3. Enabled unit before drop-in exists: verify warns; tuning writes exact
+  #    drop-in and reloads systemd once without restarting the service.
+  unit_state="enabled" unit_state_rc=0 unit_load="loaded"
+  verify_managed_units
+  assert test "${#audit_warnings[@]}" = 1
+  audit_warnings=()
+
+  systemctl_calls=()
+  tune_network_wait_online
+  assert test -f "$WAIT_ONLINE_DROPIN"
+  expected_dropin=$'# Managed by ubuntu-setup.sh (Ubuntu Server Setup).\n[Service]\nExecStart=\nExecStart=/lib/systemd/systemd-networkd-wait-online --any --timeout=30'
+  assert test "$(cat "$WAIT_ONLINE_DROPIN")" = "$expected_dropin"
+  assert grep -qx 'daemon-reload' < <(printf '%s\n' "${systemctl_calls[@]}")
+
+  # 4. Idempotent rerun (even when systemctl cat now includes our drop-in):
+  #    no rewrite and no second daemon-reload; verify passes cleanly.
+  unit_cat_body="${unit_cat_body}"$'\n\n'"# ${WAIT_ONLINE_DROPIN}"$'\n'"${expected_dropin}"
+  systemctl_calls=()
+  tune_network_wait_online
+  if grep -qx 'daemon-reload' < <(printf '%s\n' "${systemctl_calls[@]}"); then
+    die 'Unchanged wait-online drop-in triggered systemctl daemon-reload'
+  fi
+  verify_managed_units
+  assert test "${#audit_warnings[@]}" = 0
+
+  # 5. Upstream path migration (/lib -> /usr/lib) is picked up despite existing
+  #    99-server-init.conf block in systemctl cat.
+  unit_cat_body=$'# /usr/lib/systemd/system/systemd-networkd-wait-online.service\n[Service]\nExecStart=/usr/lib/systemd/systemd-networkd-wait-online\n\n'"# ${WAIT_ONLINE_DROPIN}"$'\n'"${expected_dropin}"
+  verify_managed_units
+  assert test "${#audit_warnings[@]}" = 1
+  audit_warnings=()
+  systemctl_calls=()
+  tune_network_wait_online
+  assert grep -qx 'ExecStart=/usr/lib/systemd/systemd-networkd-wait-online --any --timeout=30' "$WAIT_ONLINE_DROPIN"
+  assert grep -qx 'daemon-reload' < <(printf '%s\n' "${systemctl_calls[@]}")
+  verify_managed_units
+  assert test "${#audit_warnings[@]}" = 0
+
+  # 6. Fallback resolution via systemctl show and filesystem fallback paths.
+  unit_cat_body=""
+  unit_show_exec='{ path=/opt/systemd/systemd-networkd-wait-online ; argv[]=/opt/systemd/systemd-networkd-wait-online ; ignore_errors=no }'
+  assert test "$(resolve_wait_online_bin)" = '/opt/systemd/systemd-networkd-wait-online'
+
+  unit_show_exec=""
+  mkdir -p "$test_dir/fallback-lib"
+  printf '#!/bin/sh\nexit 0\n' >"$test_dir/fallback-lib/systemd-networkd-wait-online"
+  chmod 0755 "$test_dir/fallback-lib/systemd-networkd-wait-online"
+  WAIT_ONLINE_FALLBACKS="$test_dir/missing-usr/systemd-networkd-wait-online:$test_dir/fallback-lib/systemd-networkd-wait-online"
+  assert test "$(resolve_wait_online_bin)" = "$test_dir/fallback-lib/systemd-networkd-wait-online"
+  unset WAIT_ONLINE_FALLBACKS
+
+  # 7. Drift cases in verify_managed_units: missing ExecStart= reset, wrong
+  #    flags, NeedDaemonReload=yes, and symlinked drop-in.
+  unit_cat_body=$'[Service]\nExecStart=/usr/lib/systemd/systemd-networkd-wait-online'
+  printf '[Service]\nExecStart=/usr/lib/systemd/systemd-networkd-wait-online --any --timeout=30\n' >"$WAIT_ONLINE_DROPIN"
+  verify_managed_units
+  assert test "${#audit_warnings[@]}" = 1
+  audit_warnings=()
+
+  printf '[Service]\nExecStart=\nExecStart=/usr/lib/systemd/systemd-networkd-wait-online --timeout=120\n' >"$WAIT_ONLINE_DROPIN"
+  verify_managed_units
+  assert test "${#audit_warnings[@]}" = 1
+  audit_warnings=()
+
+  printf '[Service]\nExecStart=\nExecStart=/usr/lib/systemd/systemd-networkd-wait-online --any --timeout=30\n' >"$WAIT_ONLINE_DROPIN"
+  need_reload="yes"
+  verify_managed_units
+  assert test "${#audit_warnings[@]}" = 1
+  need_reload="no"
+  audit_warnings=()
+
+  rm -f "$WAIT_ONLINE_DROPIN"
+  printf '[Service]\nExecStart=\nExecStart=/usr/lib/systemd/systemd-networkd-wait-online --any --timeout=30\n' >"$test_dir/wait-target.conf"
+  ln -s "$test_dir/wait-target.conf" "$WAIT_ONLINE_DROPIN"
+  verify_managed_units
+  assert test "${#audit_warnings[@]}" = 1
+
+  # 8. fn_tuning invokes tune_network_wait_online.
+  called_wait_online=0
+  step() { :; }
+  tune_sysctl() { :; }
+  tune_power() { :; }
+  tune_cpu_governor() { :; }
+  tune_wifi_power() { :; }
+  tune_ubuntu_noise() { :; }
+  tune_remove_snapd() { :; }
+  tune_network_wait_online() { called_wait_online=1; }
+  fn_tuning
+  assert test "$called_wait_online" = 1
+)
+echo 'PASS: systemd-networkd-wait-online drop-in resolution, idempotency and verify drift checks'
+
 unset -f have
 have() { command -v "$1" >/dev/null 2>&1; }
 for file in "$repo/lib/ubuntu-setup.sh" "$repo"/tests/*.sh; do bash -n "$file"; done

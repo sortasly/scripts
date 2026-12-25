@@ -49,12 +49,14 @@ curl -fsSL https://lilsnibbi.dev/scripts/ubuntu-setup.sh | sudo bash -s -- --onl
 - Preserve existing swapfiles, package blacklists, and operator-owned fail2ban
   `jail.local` policies. Never lock the root rescue password.
 - Set UTC (unless `--timezone` overrides it), enable security updates (automatic
-  rebooting off by default), and apply unified power management on non-container
-  hosts: disable lid/idle sleep in logind (reloaded immediately where systemd
-  supports live logind reload, otherwise active after reboot), mask
-  suspend/hibernate targets, set available CPU governors to `performance` at
-  boot, and disable Wi-Fi power saving on wireless interfaces via systemd, udev,
-  and NetworkManager (no-op on machines without cpufreq or Wi-Fi hardware).
+  rebooting off by default), and apply unified power and boot tuning on
+  non-container hosts: disable lid/idle sleep in logind (reloaded immediately
+  where systemd supports live logind reload, otherwise active after reboot),
+  mask suspend/hibernate targets, set available CPU governors to `performance`
+  at boot, disable Wi-Fi power saving on wireless interfaces via systemd, udev,
+  and NetworkManager (no-op on machines without cpufreq or Wi-Fi hardware), and
+  cap enabled `systemd-networkd-wait-online.service` boot waits to 30 seconds on
+  `--any` online interface via a systemd drop-in without modifying Netplan YAML.
 
 One modifying run executes at a time via `flock`. Package contention times out
 without killing another updater. Failed configuration writes stop the run

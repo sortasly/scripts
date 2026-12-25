@@ -49,7 +49,8 @@ git diff --check
   neutralisation and key deduplication, `AllowUsers`/`DenyUsers` lockout checks,
   `/etc/hosts` FQDN/idempotent updates, swap filesystem guards, anchored
   unattended-upgrades blacklists, rescue passwords, unified power configuration,
-  Bash syntax, and truncated-download safety.
+  `systemd-networkd-wait-online` boot-stall drop-in and drift checks, Bash
+  syntax, and truncated-download safety.
 - `ui.sh`: instance classification, plain ASCII non-TTY output, interactive
   UTF-8 TTY box geometry and responsive step/warning wrapping, `--only=verify`
   `AUDIT` mode framing, multi-byte UTF-8 width and truncation safety under `C`
@@ -113,7 +114,8 @@ sshd. Tests do not change host configuration.
   checks persisted SSH policies (`00-server-init-auth.conf` and local LAN SSH
   blocks), active listeners, `authorized_keys` `StrictModes`, UFW/ingress rules,
   fail2ban jails and port coverage, live `/proc/sys` drift against managed
-  `sysctl.d` drop-ins, sleep target masks, and `unattended-upgrades` timers.
+  `sysctl.d` drop-ins, sleep target masks, `systemd-networkd-wait-online`
+  boot-stall drop-ins, and `unattended-upgrades` timers.
 - `--lockdown-interface` installs a separate mangle/PREROUTING guard before
   component installations. It filters both host and forwarded traffic on the
   named interfaces. Address-family transactions are separate; existing

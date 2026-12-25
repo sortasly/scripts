@@ -4091,7 +4091,7 @@ lock_root_password() {
 }
 
 # =============================================================================
-# Component 7: tuning - Performance, power, CPU governor, and Wi-Fi power save
+# Component 7: tuning - Performance, power, CPU governor, Wi-Fi, and boot wait
 # =============================================================================
 fn_tuning() {
   step "Performance tuning"
@@ -4100,6 +4100,7 @@ fn_tuning() {
   tune_power
   tune_cpu_governor
   tune_wifi_power
+  tune_network_wait_online
   tune_ubuntu_noise
   tune_remove_snapd
 }
@@ -4487,6 +4488,175 @@ wifi.powersave = 2' || true
     fi
   else
     detail "No wireless interfaces present; Wi-Fi power-save boot service and udev rule installed"
+  fi
+}
+
+WAIT_ONLINE_UNIT="systemd-networkd-wait-online.service"
+
+wait_online_dropin_path() {
+  printf '%s\n' "${WAIT_ONLINE_DROPIN:-/etc/systemd/system/systemd-networkd-wait-online.service.d/99-server-init.conf}"
+}
+
+wait_online_unit_enabled() {
+  have systemctl || return 1
+  local state="" load_state=""
+  if ! state="$(systemctl is-enabled "$WAIT_ONLINE_UNIT" 2>/dev/null)"; then
+    return 1
+  fi
+  case "$state" in
+    enabled|enabled-runtime|'') ;;
+    *) return 1 ;;
+  esac
+  load_state="$(systemctl show -p LoadState --value "$WAIT_ONLINE_UNIT" 2>/dev/null || true)"
+  case "$load_state" in
+    not-found|masked|masked-runtime|error) return 1 ;;
+  esac
+  return 0
+}
+
+resolve_wait_online_bin() {
+  local dropin line sec val tok rest bin="" seen_section=0 in_service=0 skip=0 matched_kv=0
+  dropin="$(wait_online_dropin_path)"
+
+  local section_re='^[[:space:]]*\[([^]]+)\][[:space:]]*$'
+  local exec_re='^[[:space:]]*ExecStart[[:space:]]*=[[:space:]]*(.*)$'
+  local prefix_re='^[-@:+!]+(.*)$'
+  local quoted_re='^"([^"]+)"'
+  local path_kv_re='(^|[[:space:]{;])path=(/[^[:space:];}]+)'
+  local bin_re='^/[A-Za-z0-9._/-]+$'
+
+  if have systemctl; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      line="${line%$'\r'}"
+      if [[ "$line" == "# /"* ]]; then
+        seen_section=1
+        in_service=0
+        if [ "$line" = "# $dropin" ]; then
+          skip=1
+        else
+          skip=0
+        fi
+        continue
+      fi
+      [ "$skip" -eq 0 ] || continue
+      if [[ "$line" =~ $section_re ]]; then
+        seen_section=1
+        sec="${BASH_REMATCH[1],,}"
+        if [ "$sec" = "service" ]; then
+          in_service=1
+        else
+          in_service=0
+        fi
+        continue
+      fi
+      if [ "$seen_section" -eq 0 ] || [ "$in_service" -eq 1 ]; then
+        if [[ "$line" =~ $exec_re ]]; then
+          val="${BASH_REMATCH[1]}"
+          val="${val%"${val##*[![:space:]]}"}"
+          if [ -z "$val" ]; then
+            bin=""
+            continue
+          fi
+          if [[ "$val" =~ $prefix_re ]]; then
+            val="${BASH_REMATCH[1]}"
+          fi
+          if [[ "$val" =~ $quoted_re ]]; then
+            tok="${BASH_REMATCH[1]}"
+          else
+            tok="${val%%[[:space:]]*}"
+          fi
+          if [[ "$tok" =~ $bin_re ]]; then
+            bin="$tok"
+          fi
+        fi
+      fi
+    done < <(systemctl cat "$WAIT_ONLINE_UNIT" 2>/dev/null || true)
+
+    if [ -z "$bin" ]; then
+      while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        rest="$line"
+        matched_kv=0
+        while [[ "$rest" =~ $path_kv_re ]]; do
+          matched_kv=1
+          tok="${BASH_REMATCH[2]}"
+          if [[ "$tok" =~ $bin_re ]]; then
+            bin="$tok"
+          fi
+          rest="${rest#*"path=${tok}"}"
+        done
+        if [ "$matched_kv" -eq 0 ]; then
+          val="${line#"${line%%[![:space:]]*}"}"
+          if [[ "$val" =~ $prefix_re ]]; then
+            val="${BASH_REMATCH[1]}"
+          fi
+          if [[ "$val" =~ $quoted_re ]]; then
+            tok="${BASH_REMATCH[1]}"
+          else
+            tok="${val%%[[:space:];\}]*}"
+          fi
+          if [[ "$tok" =~ $bin_re ]]; then
+            bin="$tok"
+          fi
+        fi
+      done < <(systemctl show -p ExecStart --value "$WAIT_ONLINE_UNIT" 2>/dev/null || true)
+    fi
+  fi
+
+  if [ -n "$bin" ]; then
+    printf '%s\n' "$bin"
+    return 0
+  fi
+
+  local fallbacks="${WAIT_ONLINE_FALLBACKS:-/usr/lib/systemd/systemd-networkd-wait-online:/lib/systemd/systemd-networkd-wait-online}"
+  local candidate first_fallback=""
+  local -a candidates=()
+  IFS=':' read -r -a candidates <<<"$fallbacks"
+  for candidate in "${candidates[@]}"; do
+    [ -n "$candidate" ] || continue
+    [ -n "$first_fallback" ] || first_fallback="$candidate"
+    if [ -x "$candidate" ]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  for candidate in "${candidates[@]}"; do
+    [ -n "$candidate" ] || continue
+    if [ -e "$candidate" ]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  printf '%s\n' "${first_fallback:-/usr/lib/systemd/systemd-networkd-wait-online}"
+}
+
+tune_network_wait_online() {
+  if in_container; then
+    detail "Container detected; skipping $WAIT_ONLINE_UNIT boot tuning"
+    return 0
+  fi
+
+  if ! wait_online_unit_enabled; then
+    detail "$WAIT_ONLINE_UNIT is not enabled; skipping boot-stall drop-in"
+    return 0
+  fi
+
+  local wait_bin dropin conf
+  wait_bin="$(resolve_wait_online_bin)"
+  dropin="$(wait_online_dropin_path)"
+  conf="# Managed by ubuntu-setup.sh (Ubuntu Server Setup).
+[Service]
+ExecStart=
+ExecStart=${wait_bin} --any --timeout=30"
+
+  if write_file "$dropin" 0644 "$conf"; then
+    if run systemctl daemon-reload; then
+      ok "Capped $WAIT_ONLINE_UNIT boot wait at 30s (--any interface)"
+    else
+      warn "Wrote $dropin, but systemctl daemon-reload failed."
+    fi
+  else
+    detail "$WAIT_ONLINE_UNIT boot-stall drop-in already in place"
   fi
 }
 
@@ -4961,6 +5131,70 @@ verify_sysctl_drift() {
   done
 }
 
+verify_wait_online_dropin() {
+  local dropin expected_bin line sec val perm=""
+  local seen_service=0 in_service=0 cleared=0 cmd=""
+  dropin="$(wait_online_dropin_path)"
+
+  if [ -L "$dropin" ]; then
+    warn "$WAIT_ONLINE_UNIT drop-in is a symlink ($dropin)."
+    return 0
+  fi
+  if [ ! -f "$dropin" ] || [ ! -r "$dropin" ]; then
+    warn "$WAIT_ONLINE_UNIT is enabled without boot-stall drop-in ($dropin)."
+    return 0
+  fi
+
+  perm="$(stat -c '%a' "$dropin" 2>/dev/null || true)"
+  if [[ "$perm" =~ ^[0-7]+$ ]] && (( (8#$perm & 022) != 0 )); then
+    warn "$WAIT_ONLINE_UNIT drop-in $dropin has unsafe permissions ($perm; expected 0644)."
+  fi
+
+  expected_bin="$(resolve_wait_online_bin)"
+  local comment_re='^[[:space:]]*([#;]|$)'
+  local section_re='^[[:space:]]*\[([^]]+)\][[:space:]]*$'
+  local exec_re='^[[:space:]]*ExecStart[[:space:]]*=[[:space:]]*(.*)$'
+
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    if [[ "$line" =~ $comment_re ]]; then
+      continue
+    fi
+    if [[ "$line" =~ $section_re ]]; then
+      sec="${BASH_REMATCH[1],,}"
+      if [ "$sec" = "service" ]; then
+        seen_service=1
+        in_service=1
+      else
+        in_service=0
+      fi
+      continue
+    fi
+    if [ "$in_service" -eq 1 ] && [[ "$line" =~ $exec_re ]]; then
+      val="${BASH_REMATCH[1]}"
+      val="${val%"${val##*[![:space:]]}"}"
+      if [ -z "$val" ]; then
+        cleared=1
+        cmd=""
+      elif [ -z "$cmd" ]; then
+        cmd="$val"
+      else
+        cmd="${cmd}"$'\n'"$val"
+      fi
+    fi
+  done <"$dropin"
+
+  if [ "$seen_service" -ne 1 ] || [ "$cleared" -ne 1 ] \
+      || [ "$cmd" != "${expected_bin} --any --timeout=30" ]; then
+    warn "$WAIT_ONLINE_UNIT drop-in drift in $dropin (expected 'ExecStart=' then 'ExecStart=${expected_bin} --any --timeout=30')."
+    return 0
+  fi
+
+  if [ "$(systemctl show -p NeedDaemonReload --value "$WAIT_ONLINE_UNIT" 2>/dev/null || echo no)" = "yes" ]; then
+    warn "$WAIT_ONLINE_UNIT has unapplied unit changes on disk (run 'systemctl daemon-reload')."
+  fi
+}
+
 verify_managed_units() {
   if [ -f /etc/apt/apt.conf.d/52-server-init ] && have systemctl; then
     local unit
@@ -4984,6 +5218,9 @@ verify_managed_units() {
       if [ "$(systemctl is-enabled cpu-performance-governor.service 2>/dev/null || true)" != "enabled" ]; then
         warn "cpu-performance-governor.service is disabled."
       fi
+    fi
+    if wait_online_unit_enabled; then
+      verify_wait_online_dropin
     fi
   fi
 }
